@@ -157,6 +157,8 @@ const partnerOrderVerifyAttempts = readPositiveIntegerEnv("PARTNER_ORDER_VERIFY_
 const partnerOrderVerifyRetryDelayMs = readPositiveIntegerEnv(
   "PARTNER_ORDER_VERIFY_RETRY_DELAY_MS", 500, 0, 5000
 );
+const otpWebhookEnabled = !["false", "0", "no", "off", "disabled"]
+  .includes(String(process.env.OTP_WEBHOOK_ENABLED ?? "true").trim().toLowerCase());
 const otpWebhookUrl = process.env.OTP_WEBHOOK_URL || "";
 const otpWebhookSecret = process.env.OTP_WEBHOOK_SECRET || "";
 const otpWebhookIntervalMs = readPositiveIntegerEnv("OTP_WEBHOOK_POLL_INTERVAL_MS", 5000, 1000, 60000);
@@ -1099,7 +1101,9 @@ function getLatestCarrierNumber(messages) {
 
 async function initializeOrderExpirationTimers() {
   await (await getRuntimeStore()).call("expire");
-  if (!otpWebhookUrl || !otpWebhookSecret) {
+  if (!otpWebhookEnabled) {
+    console.log("OTP webhook worker disabled by OTP_WEBHOOK_ENABLED; OTPs will be checked only on getStatus requests.");
+  } else if (!otpWebhookUrl || !otpWebhookSecret) {
     console.error("OTP webhook worker disabled: OTP_WEBHOOK_URL and OTP_WEBHOOK_SECRET must both be set.");
   } else {
     await startOtpWebhookWorker();
@@ -1128,7 +1132,7 @@ async function initializeOrderExpirationTimers() {
 }
 
 async function startOtpWebhookWorker() {
-  if (!otpWebhookUrl || !otpWebhookSecret || otpWebhookTimer) return;
+  if (!otpWebhookEnabled || !otpWebhookUrl || !otpWebhookSecret || otpWebhookTimer) return;
   if (!await acquireOtpWebhookWorkerLock()) {
     if (!otpWebhookStartTimer) {
       console.error("OTP webhook worker waiting for .otp-webhook-worker.lock; will retry startup.");
@@ -1180,7 +1184,7 @@ async function acquireOtpWebhookWorkerLock() {
 }
 
 async function deliverPendingOtpWebhooks() {
-  if (!otpWebhookUrl || !otpWebhookSecret) return;
+  if (!otpWebhookEnabled || !otpWebhookUrl || !otpWebhookSecret) return;
   if (otpWebhookDeliveryPromise) return otpWebhookDeliveryPromise;
   otpWebhookDeliveryPromise = deliverPendingOtpWebhooksOnce();
   try { await otpWebhookDeliveryPromise; }
@@ -1265,6 +1269,7 @@ async function deliverPendingOtpWebhooksOnce() {
 }
 
 async function pollOneOrderForWebhook(order, services) {
+  if (!otpWebhookEnabled) return;
   const store = await getRuntimeStore();
   const currentOrder = await store.call("getOrder", order.orderId);
   if (!currentOrder || !["active", "completed"].includes(currentOrder.status)
@@ -1293,7 +1298,7 @@ async function pollOneOrderForWebhook(order, services) {
 }
 
 async function pollOrdersForWebhook() {
-  if (otpWebhookPollPromise || !otpWebhookUrl || !otpWebhookSecret) return;
+  if (!otpWebhookEnabled || otpWebhookPollPromise || !otpWebhookUrl || !otpWebhookSecret) return;
   otpWebhookPollPromise = (async () => {
     try {
       const [store, services] = await Promise.all([getRuntimeStore(), readConfiguredServices()]);
@@ -4240,7 +4245,7 @@ async function handleRequest(request, response) {
     if (request.method !== "GET") { response.writeHead(405, { Allow: "GET" }); response.end("Method Not Allowed"); return; }
     try {
       const status = await (await getRuntimeStore()).call("otpWebhookStatus");
-      sendJson(response, 200, { configured: Boolean(otpWebhookUrl && otpWebhookSecret), worker: Boolean(otpWebhookTimer), ...status });
+      sendJson(response, 200, { enabled: otpWebhookEnabled, configured: Boolean(otpWebhookUrl && otpWebhookSecret), worker: Boolean(otpWebhookTimer), ...status });
     } catch (error) { sendJson(response, 500, { error: "Could not read webhook status." }); }
     return;
   }

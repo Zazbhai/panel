@@ -814,6 +814,24 @@ function completedOrder() {
       "Completed orders must return saved OTPs without requiring Firebase or service-config reads");
   }
   {
+    const f = serverFixture({ env: { OTP_WEBHOOK_ENABLED: "false" } });
+    const now = Date.now();
+    const order = { ...completedOrder(), orderId: "b".repeat(24), status: "active",
+      receivedOtp: null, receivedAt: null, receivedOtps: [], createdAt: now - 1000,
+      expiresAt: now + 600000 };
+    f.setRotation({ databaseUrls: ["https://fixture.firebaseio.com"], serviceUsage: {}, orders: [order] });
+    f.files.set([...f.files.keys()].find((name) => name.endsWith("services.json")), JSON.stringify([{
+      id: "fixture", name: "fixture", enabled: true, template: "Code [OTP]"
+    }]));
+    f.fetch = async (url) => ({ ok: true, status: 200, json: async () => ({
+      sms: { message: "Your Code 654321", timestamp: now }
+    }) });
+    const result = await f.request(`/stubs/handler_api.php?action=getStatus&id=${order.orderId}&api_key=${f.apiKey}`);
+    assert.equal(result.status, 200);
+    assert.equal(result.body, "STATUS_OK:654321",
+      "Disabling webhook polling must preserve traditional getStatus OTP polling");
+  }
+  {
     const f = serverFixture({ env: {
       OTP_WEBHOOK_URL: "https://partner.test/callback",
       OTP_WEBHOOK_SECRET: "fixture-webhook-secret"
