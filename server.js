@@ -153,7 +153,10 @@ const partnerOrderVerifyKey = process.env.PARTNER_ORDER_VERIFY_KEY
 const partnerOrderVerifyRequired = !["false", "0", "no", "off"]
   .includes(String(process.env.PARTNER_ORDER_VERIFY_REQUIRED ?? "true").trim().toLowerCase());
 const partnerOrderVerifyTimeoutMs = readPositiveIntegerEnv("PARTNER_ORDER_VERIFY_TIMEOUT_MS", 3000, 500, 10000);
-const partnerOrderVerifyAttempts = readPositiveIntegerEnv("PARTNER_ORDER_VERIFY_ATTEMPTS", 3, 1, 5);
+const partnerOrderVerifyAttempts = readPositiveIntegerEnv("PARTNER_ORDER_VERIFY_ATTEMPTS", 5, 1, 5);
+const partnerOrderVerifyRetryDelayMs = readPositiveIntegerEnv(
+  "PARTNER_ORDER_VERIFY_RETRY_DELAY_MS", 500, 0, 5000
+);
 const otpWebhookUrl = process.env.OTP_WEBHOOK_URL || "";
 const otpWebhookSecret = process.env.OTP_WEBHOOK_SECRET || "";
 const otpWebhookIntervalMs = readPositiveIntegerEnv("OTP_WEBHOOK_POLL_INTERVAL_MS", 5000, 1000, 60000);
@@ -1899,6 +1902,11 @@ async function verifyPartnerOrder(externalOrderId) {
     return { verified: false, retryable: true, reason: error.message };
   }
   let lastError = null;
+  const waitBeforeRetry = async (attempt) => {
+    const delayMs = Math.min(2000, partnerOrderVerifyRetryDelayMs * (2 ** Math.max(0, attempt - 1)));
+    if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    else await Promise.resolve();
+  };
   for (let attempt = 1; attempt <= partnerOrderVerifyAttempts; attempt++) {
     try {
       const response = await fetch(endpoint, {
@@ -1907,12 +1915,10 @@ async function verifyPartnerOrder(externalOrderId) {
       });
       if (response.status === 404) {
         if (attempt < partnerOrderVerifyAttempts) {
-          // Retry immediately; the verification endpoint is read-only and the
-          // API request must stay inside the caller's short latency budget.
-          await Promise.resolve();
+          await waitBeforeRetry(attempt);
           continue;
         }
-        return { verified: false, missing: true, reason: "verification endpoint returned HTTP 404" };
+        return { verified: false, missing: true, reason: `verification endpoint returned HTTP 404 after ${attempt} checks` };
       }
       if (!response.ok) {
         const error = new Error(`Partner order verification returned HTTP ${response.status}.`);
@@ -1927,10 +1933,14 @@ async function verifyPartnerOrder(externalOrderId) {
       }
       if (result?.found === false || (result?.found === true && ["cancelled", "canceled", "expired", "not_found"].includes(partnerStatus))) {
         if (attempt < partnerOrderVerifyAttempts) {
-          await Promise.resolve();
+          await waitBeforeRetry(attempt);
           continue;
         }
-        return { verified: false, missing: true, reason: "partner reports order not found" };
+        const returnedId = String(result?.order_id || "").trim();
+        const detail = returnedId && returnedId !== externalOrderId
+          ? `returned order_id=${returnedId}`
+          : `status=${partnerStatus || "not found"}`;
+        return { verified: false, missing: true, reason: `partner still reports order missing after ${attempt} checks (${detail})` };
       }
       throw new Error("Partner order verification returned an invalid or mismatched order ID.");
     } catch (error) {
@@ -1938,7 +1948,7 @@ async function verifyPartnerOrder(externalOrderId) {
       // A timeout, network error, malformed body, or 5xx is inconclusive. Keep
       // the local lease so a real partner order cannot be detached from it.
       if (attempt < partnerOrderVerifyAttempts) {
-        await Promise.resolve();
+        await waitBeforeRetry(attempt);
       }
     }
   }
@@ -3555,7 +3565,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
           const cleanup = await (await getRuntimeStore()).call("discardUnverifiedOrder", {
             orderId: reservation.orderId
           });
-          console.warn(`[Partner order verify] ${externalOrderId} not found; local order ${reservation.orderId} ${cleanup.ok ? "removed and number returned to stock" : `retained (${cleanup.code})`}.`);
+          console.warn(`[Partner order verify] ${externalOrderId} not found (${verification.reason}); local order ${reservation.orderId} ${cleanup.ok ? "removed and number returned to stock" : `retained (${cleanup.code})`}.`);
           if (cleanup.ok) {
             requestReadyNumberQueueRefresh(service);
             requestNumberPoolRefresh(service);

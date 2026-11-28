@@ -360,6 +360,30 @@ function completedOrder() {
   }
   {
     const f = serverFixture({ env: {
+      PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key",
+      PARTNER_ORDER_VERIFY_ATTEMPTS: "3",
+      PARTNER_ORDER_VERIFY_RETRY_DELAY_MS: "1"
+    } });
+    f.context.setTimeout = (callback, delay, ...args) => globalThis.setTimeout(callback, delay, ...args);
+    let verificationCalls = 0;
+    f.fetch = async (url) => {
+      const parsed = new URL(url);
+      assert.equal(parsed.searchParams.get("order_id"), "provider-order-delayed");
+      verificationCalls++;
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify(verificationCalls < 3
+          ? { found: false }
+          : { found: true, order_id: "provider-order-delayed", status: "active" })
+      };
+    };
+    const result = await f.context.verifyPartnerOrder("provider-order-delayed");
+    assert.deepEqual({ ...result }, { verified: true, status: "active" });
+    assert.equal(verificationCalls, 3,
+      "Short-lived partner indexing delays should be retried before the local number is released");
+  }
+  {
+    const f = serverFixture({ env: {
       PARTNER_ORDER_VERIFY_REQUIRED: "true",
       PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key"
     } });
@@ -373,7 +397,8 @@ function completedOrder() {
   {
     const f = serverFixture({ env: {
       PARTNER_ORDER_VERIFY_REQUIRED: "true",
-      PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key"
+      PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key",
+      PARTNER_ORDER_VERIFY_RETRY_DELAY_MS: "0"
     } });
     const databaseUrl = "https://fixture.firebaseio.com";
     const now = Date.now();
