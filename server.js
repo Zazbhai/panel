@@ -136,6 +136,15 @@ const priorityStockJobTimeoutMs = readPositiveIntegerEnv("PRIORITY_STOCK_JOB_TIM
 // read. Warm-pool requests still return immediately; this only affects cold
 // discovery and explicit NUMBER_REQUEST_TIMEOUT_MS overrides.
 const numberRequestTimeoutMs = readPositiveIntegerEnv("NUMBER_REQUEST_TIMEOUT_MS", 30000, 1000, 30000);
+const partnerOrderVerifyUrl = process.env.PARTNER_ORDER_VERIFY_URL
+  || "https://candysms.website/api/private/order-verify";
+const partnerOrderVerifyKey = process.env.PARTNER_ORDER_VERIFY_KEY
+  || process.env.ORDER_HISTORY_SECRET
+  || process.env.PARTNER_ORDER_HISTORY_KEY
+  || process.env.CANDYSMS_API_KEY
+  || "";
+const partnerOrderVerifyTimeoutMs = readPositiveIntegerEnv("PARTNER_ORDER_VERIFY_TIMEOUT_MS", 3000, 500, 10000);
+const partnerOrderVerifyAttempts = readPositiveIntegerEnv("PARTNER_ORDER_VERIFY_ATTEMPTS", 3, 1, 5);
 const otpWebhookUrl = process.env.OTP_WEBHOOK_URL || "";
 const otpWebhookSecret = process.env.OTP_WEBHOOK_SECRET || "";
 const otpWebhookIntervalMs = readPositiveIntegerEnv("OTP_WEBHOOK_POLL_INTERVAL_MS", 5000, 1000, 60000);
@@ -1183,13 +1192,24 @@ async function deliverPendingOtpWebhooksOnce() {
         sent = response.ok;
         if (!sent) {
           try { failureCode = JSON.parse(responseBody).code || null; } catch { /* non-JSON provider response */ }
-          permanent = response.status >= 400 && response.status < 500
-            && ![408, 425, 429].includes(response.status);
+          // HTTP responses are final delivery decisions. A partner response
+          // such as 404, 422, 429, 502, or 503 must not create an automatic
+          // retry loop; operators can explicitly requeue after correcting the
+          // endpoint/order mapping.
+          permanent = true;
         }
         const responseLog = `[OTP webhook] response for ${item.external_order_id}: HTTP ${response.status}; body=${responseBody || "<empty>"}`;
         if (sent) console.log(responseLog);
         else console.error(`${responseLog}${permanent ? "; automatic retries stopped pending ID correction/manual retry" : ""}`);
-      } catch (error) { console.error(`[OTP webhook] request failed for ${item.external_order_id}:`, error.message); }
+      } catch (error) {
+        failureCode = "WEBHOOK_REQUEST_ERROR";
+        // Network/transport failures are the only automatic retry case. Allow
+        // three retries after the initial attempt, then retain the failed OTP
+        // for explicit operator requeue instead of retrying forever.
+        permanent = attempt >= 4;
+        console.error(`[OTP webhook] request failed for ${item.external_order_id} (attempt ${attempt}/${4}):`, error.message);
+        if (permanent) console.error(`[OTP webhook] automatic retries stopped for ${item.external_order_id} after 3 retries.`);
+      }
       await store.call("markOtpWebhookAttempt", {
         orderId: item.local_order_id, otpKey: item.otpKey, sent, permanent, failureCode
       });
@@ -1813,6 +1833,65 @@ async function readUpstreamJson(response, maximumBytes) {
   } catch {
     throw new Error("Upstream returned invalid JSON.");
   }
+}
+
+async function verifyPartnerOrder(externalOrderId) {
+  if (!partnerOrderVerifyKey) {
+    return { verified: false, retryable: true, reason: "verification key is not configured" };
+  }
+  let endpoint;
+  try {
+    endpoint = new URL(partnerOrderVerifyUrl);
+    if (endpoint.protocol !== "https:") throw new Error("verification endpoint must use HTTPS");
+    endpoint.search = new URLSearchParams({ key: partnerOrderVerifyKey, order_id: externalOrderId }).toString();
+  } catch (error) {
+    return { verified: false, retryable: true, reason: error.message };
+  }
+  let lastError = null;
+  for (let attempt = 1; attempt <= partnerOrderVerifyAttempts; attempt++) {
+    try {
+      const response = await fetch(endpoint, {
+        redirect: "error",
+        signal: AbortSignal.timeout(partnerOrderVerifyTimeoutMs)
+      });
+      if (response.status === 404) {
+        if (attempt < partnerOrderVerifyAttempts) {
+          // Retry immediately; the verification endpoint is read-only and the
+          // API request must stay inside the caller's short latency budget.
+          await Promise.resolve();
+          continue;
+        }
+        return { verified: false, missing: true, reason: "verification endpoint returned HTTP 404" };
+      }
+      if (!response.ok) {
+        const error = new Error(`Partner order verification returned HTTP ${response.status}.`);
+        error.status = response.status;
+        throw error;
+      }
+      const result = await readUpstreamJson(response, 65536);
+      const partnerStatus = String(result?.status || "").trim().toLowerCase();
+      if (result?.found === true && String(result.order_id || "") === externalOrderId
+        && partnerStatus && !["cancelled", "canceled", "expired", "not_found"].includes(partnerStatus)) {
+        return { verified: true, status: partnerStatus };
+      }
+      if (result?.found === false || (result?.found === true && ["cancelled", "canceled", "expired", "not_found"].includes(partnerStatus))) {
+        if (attempt < partnerOrderVerifyAttempts) {
+          await Promise.resolve();
+          continue;
+        }
+        return { verified: false, missing: true, reason: "partner reports order not found" };
+      }
+      throw new Error("Partner order verification returned an invalid or mismatched order ID.");
+    } catch (error) {
+      lastError = error;
+      // A timeout, network error, malformed body, or 5xx is inconclusive. Keep
+      // the local lease so a real partner order cannot be detached from it.
+      if (attempt < partnerOrderVerifyAttempts) {
+        await Promise.resolve();
+      }
+    }
+  }
+  return { verified: false, retryable: true, reason: lastError?.message || "verification did not complete" };
 }
 
 async function fetchDatabaseJson(endpoint, timeoutMs = 15000, parentSignal = null, onResponseBytes = null, priority = 0) {
@@ -3237,6 +3316,54 @@ async function handleLocalOtpRequest(requestUrl, response) {
       sendText(response, 200, "BAD_SERVICE");
       return;
     }
+    if (externalOrderId) {
+      try {
+        const existingOrder = await (await getRuntimeStore()).call("findOrderByExternalId", { externalOrderId });
+        if (existingOrder) {
+          if (normalizeServiceName(existingOrder.service).toLowerCase() !== service) {
+            clearTimeout(allocationTimer);
+            sendJson(response, 409, {
+              error: "This client order ID is already linked to a different service.",
+              code: "ORDER_ID_SERVICE_CONFLICT"
+            });
+            return;
+          }
+          if (["active", "completed"].includes(existingOrder.status) && existingOrder.expiresAt > Date.now()) {
+            const verification = await verifyPartnerOrder(externalOrderId);
+            if (verification.verified) {
+              clearTimeout(allocationTimer);
+              sendText(response, 200, `ACCESS_NUMBER:${existingOrder.orderId}:${existingOrder.number}`);
+              return;
+            }
+            if (verification.missing) {
+              await (await getRuntimeStore()).call("unlockUnreceivedOrder", {
+                orderId: existingOrder.orderId, partnerStatus: "not_found"
+              });
+              clearTimeout(allocationTimer);
+              sendText(response, 200, "NO_NUMBERS");
+              return;
+            }
+            clearTimeout(allocationTimer);
+            sendJson(response, 503, {
+              error: "The client order could not be verified yet. Retry shortly; its number remains reserved.",
+              code: "ORDER_VERIFY_UNAVAILABLE"
+            }, { "Retry-After": "1" });
+            return;
+          }
+          clearTimeout(allocationTimer);
+          sendText(response, 200, "NO_NUMBERS");
+          return;
+        }
+      } catch (error) {
+        clearTimeout(allocationTimer);
+        console.error("Could not look up an existing client order:", error.message);
+        sendJson(response, 503, {
+          error: "Could not safely check for an existing client order. Retry shortly.",
+          code: "ORDER_LOOKUP_UNAVAILABLE"
+        }, { "Retry-After": "1" });
+        return;
+      }
+    }
     requestedNumberPoolServices.add(service);
     // Refresh stale saved mappings before demand exhausts the prepared pool.
     // This runs in the background and coalesces per service; allocation still
@@ -3296,14 +3423,55 @@ async function handleLocalOtpRequest(requestUrl, response) {
     }
     if (externalOrderId) {
       try {
-        const mapping = await (await getRuntimeStore()).call("setWebhookOrderId", {
+        const mapping = await (await getRuntimeStore()).call("setExternalOrderId", {
           orderId: reservation.orderId, externalOrderId
         });
         if (!mapping.ok) {
           console.error(`Could not map provider order ID to local order ${reservation.orderId}: ${mapping.code}`);
+          await (await getRuntimeStore()).call("unlockUnreceivedOrder", {
+            orderId: reservation.orderId, partnerStatus: "not_found"
+          });
+          sendJson(response, 503, {
+            error: "Could not safely link this order to the client order ID. Retry the request.",
+            code: "ORDER_LINK_FAILED"
+          }, { "Retry-After": "1" });
+          return;
         }
       } catch (error) {
         console.error(`Could not map provider order ID to local order ${reservation.orderId}:`, error.message);
+        try {
+          await (await getRuntimeStore()).call("unlockUnreceivedOrder", {
+            orderId: reservation.orderId, partnerStatus: "not_found"
+          });
+        } catch (cleanupError) {
+          console.error(`Could not release unlinked order ${reservation.orderId}:`, cleanupError.message);
+        }
+        sendJson(response, 503, {
+          error: "Could not safely link this order to the client order ID. Retry the request.",
+          code: "ORDER_LINK_FAILED"
+        }, { "Retry-After": "1" });
+        return;
+      }
+      const verification = await verifyPartnerOrder(externalOrderId);
+      if (verification.missing) {
+        try {
+          const cleanup = await (await getRuntimeStore()).call("unlockUnreceivedOrder", {
+            orderId: reservation.orderId, partnerStatus: "not_found"
+          });
+          console.warn(`[Partner order verify] ${externalOrderId} not found; local order ${reservation.orderId} released (${cleanup.code}).`);
+        } catch (error) {
+          console.error(`[Partner order verify] Could not release missing local order ${reservation.orderId}:`, error.message);
+        }
+        sendText(response, 200, "NO_NUMBERS");
+        return;
+      }
+      if (!verification.verified) {
+        console.error(`[Partner order verify] Could not verify ${externalOrderId}; local order ${reservation.orderId} remains linked and reserved: ${verification.reason}.`);
+        sendJson(response, 503, {
+          error: "The client order could not be verified yet. Retry shortly; its number remains reserved.",
+          code: "ORDER_VERIFY_UNAVAILABLE"
+        }, { "Retry-After": "1" });
+        return;
       }
     }
     sendText(response, 200, `ACCESS_NUMBER:${reservation.orderId}:${reservation.number}`);

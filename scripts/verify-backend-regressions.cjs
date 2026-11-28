@@ -313,6 +313,140 @@ function completedOrder() {
     assert.equal(results[0].reason.retryAfterMs, 2000);
   }
   {
+    const f = serverFixture({ env: { PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key" } });
+    const databaseUrl = "https://fixture.firebaseio.com";
+    const now = Date.now();
+    await f.context.getRuntimeStore();
+    f.setRotation({ databaseUrls: [databaseUrl], serviceUsage: {}, orders: [] });
+    const servicesPath = [...f.files.keys()].find((name) => name.endsWith("services.json"));
+    f.files.set(servicesPath, JSON.stringify([{
+      id: "fixture", name: "fixture", enabled: true,
+      templates: [{ text: "Code {{OTP}}", enabled: true }]
+    }]));
+    f.runtime.remember({ database: databaseUrl, deviceId: "verify-device", number: "9000000011",
+      now, verifiedAt: now });
+    f.runtime.recordDatabaseCheck({ database: databaseUrl, now });
+    vm.runInContext(`activeClientOnlineIds.set(${JSON.stringify(databaseUrl)}, {
+      onlineIds: new Set(["verify-device"]), checkedIds: null, complete: true,
+      expiresAt: Date.now() + 30000
+    })`, f.context);
+    let verificationCalls = 0;
+    f.fetch = async (url) => {
+      if (String(url).startsWith(databaseUrl + "/clients.json")) {
+        return { ok: true, status: 200, json: async () => ({ "verify-device": { status: true } }) };
+      }
+      if (String(url).startsWith(databaseUrl + "/messages/")) {
+        return { ok: true, status: 200, json: async () => null };
+      }
+      assert.match(String(url), /^https:\/\/candysms\.website\/api\/private\/order-verify\?/);
+      const parsed = new URL(url);
+      assert.equal(parsed.searchParams.get("key"), "verify-fixture-key");
+      assert.equal(parsed.searchParams.get("order_id"), "provider-order-verified");
+      verificationCalls++;
+      return { ok: true, status: 200, text: async () => JSON.stringify({
+        found: true, order_id: "provider-order-verified", status: "active"
+      }) };
+    };
+    const result = await f.request(`/stubs/handler_api.php?action=getNumber&service=fixture&external_order_id=provider-order-verified&api_key=${f.apiKey}`);
+    assert.equal(result.status, 200);
+    assert.match(result.body, /^ACCESS_NUMBER:/,
+      "A verified partner order should receive the allocated number");
+    assert.equal(verificationCalls, 1);
+    const localOrderId = result.body.split(":")[1];
+    assert.equal(f.runtime.getOrder(localOrderId).externalOrderId, "provider-order-verified",
+      "The verified provider ID must be linked to the durable local order");
+  }
+  {
+    const f = serverFixture({ env: { PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key" } });
+    const databaseUrl = "https://fixture.firebaseio.com";
+    const now = Date.now();
+    await f.context.getRuntimeStore();
+    f.setRotation({ databaseUrls: [databaseUrl], serviceUsage: {}, orders: [] });
+    const servicesPath = [...f.files.keys()].find((name) => name.endsWith("services.json"));
+    f.files.set(servicesPath, JSON.stringify([{
+      id: "fixture", name: "fixture", enabled: true,
+      templates: [{ text: "Code {{OTP}}", enabled: true }]
+    }]));
+    f.runtime.remember({ database: databaseUrl, deviceId: "missing-device", number: "9000000012",
+      now, verifiedAt: now });
+    f.runtime.recordDatabaseCheck({ database: databaseUrl, now });
+    vm.runInContext(`activeClientOnlineIds.set(${JSON.stringify(databaseUrl)}, {
+      onlineIds: new Set(["missing-device"]), checkedIds: null, complete: true,
+      expiresAt: Date.now() + 30000
+    })`, f.context);
+    f.fetch = async (url) => {
+      if (String(url).startsWith(databaseUrl + "/clients.json")) {
+        return { ok: true, status: 200, json: async () => ({ "missing-device": { status: true } }) };
+      }
+      if (String(url).startsWith(databaseUrl + "/messages/")) {
+        return { ok: true, status: 200, json: async () => null };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ found: false }) };
+    };
+    const result = await f.request(`/stubs/handler_api.php?action=getNumber&service=fixture&external_order_id=provider-order-missing&api_key=${f.apiKey}`);
+    assert.equal(result.status, 200);
+    assert.equal(result.body, "NO_NUMBERS",
+      "A confirmed missing partner order must not receive an ACCESS_NUMBER");
+    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM orders").get().n, 1,
+      "The rejected local order is retained as an audit record");
+    const order = f.runtime.sql("SELECT * FROM orders").get();
+    assert.equal(order.status, "cancelled");
+    assert.equal(order.number_active, 0);
+    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM leases").get().n, 0,
+      "The missing order's number lease must be released");
+    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM service_locks").get().n, 0,
+      "The missing order must release the service number lock");
+  }
+  {
+    const f = serverFixture({ env: {
+      PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key",
+      PARTNER_ORDER_VERIFY_ATTEMPTS: "1"
+    } });
+    const databaseUrl = "https://fixture.firebaseio.com";
+    const now = Date.now();
+    await f.context.getRuntimeStore();
+    f.setRotation({ databaseUrls: [databaseUrl], serviceUsage: {}, orders: [] });
+    const servicesPath = [...f.files.keys()].find((name) => name.endsWith("services.json"));
+    f.files.set(servicesPath, JSON.stringify([{
+      id: "fixture", name: "fixture", enabled: true,
+      templates: [{ text: "Code {{OTP}}", enabled: true }]
+    }]));
+    f.runtime.remember({ database: databaseUrl, deviceId: "retry-device", number: "9000000013",
+      now, verifiedAt: now });
+    f.runtime.recordDatabaseCheck({ database: databaseUrl, now });
+    vm.runInContext(`activeClientOnlineIds.set(${JSON.stringify(databaseUrl)}, {
+      onlineIds: new Set(["retry-device"]), checkedIds: null, complete: true,
+      expiresAt: Date.now() + 30000
+    })`, f.context);
+    let available = false;
+    f.fetch = async (url) => {
+      if (String(url).startsWith(databaseUrl + "/clients.json")) {
+        return { ok: true, status: 200, json: async () => ({ "retry-device": { status: true } }) };
+      }
+      if (String(url).startsWith(databaseUrl + "/messages/")) {
+        return { ok: true, status: 200, json: async () => null };
+      }
+      if (!available) return { ok: false, status: 503, text: async () => "temporarily unavailable" };
+      return { ok: true, status: 200, text: async () => JSON.stringify({
+        found: true, order_id: "provider-order-retry", status: "active"
+      }) };
+    };
+    const route = `/stubs/handler_api.php?action=getNumber&service=fixture&external_order_id=provider-order-retry&api_key=${f.apiKey}`;
+    const uncertain = await f.request(route);
+    assert.equal(uncertain.status, 503,
+      "An inconclusive verification must not return an unverified number");
+    const active = f.runtime.sql("SELECT * FROM orders WHERE external_order_id=?").get("provider-order-retry");
+    assert(active, "The order stays linked while client verification is temporarily unavailable");
+    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM leases WHERE order_id=?").get(active.id).n, 1,
+      "The number stays reserved while verification is inconclusive");
+    available = true;
+    const recovered = await f.request(route);
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.body, `ACCESS_NUMBER:${active.id}:9000000013`,
+      "A retried request should return the same verified order instead of allocating a duplicate");
+    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM orders").get().n, 1);
+  }
+  {
     const f = serverFixture();
     f.setRotation({ databaseUrls: ["https://fixture.firebaseio.com"], serviceUsage: {}, orders: [] });
     const servicesPath = [...f.files.keys()].find((name) => name.endsWith("services.json"));
@@ -622,7 +756,7 @@ function completedOrder() {
         callbacks.push({ headers: options.headers, payload: JSON.parse(options.body) });
         if (failNextCallback) {
           failNextCallback = false;
-          return { ok: false, status: 503, text: async () => "temporary failure" };
+          throw new Error("simulated connection reset");
         }
         return { ok: true, status: 200, text: async () => "ok" };
       }
@@ -677,6 +811,56 @@ function completedOrder() {
     const linked = await f.request(`/api/order-link?api_key=${f.apiKey}`, { method: "POST",
       body: { local_order_id: "a".repeat(24), external_order_id: "partner-order-api" } });
     assert.equal(linked.status, 404, "An unknown local order cannot be linked");
+  }
+  {
+    const f = serverFixture({ env: {
+      OTP_WEBHOOK_URL: "https://partner.test/callback",
+      OTP_WEBHOOK_SECRET: "fixture-webhook-secret"
+    } });
+    await f.context.getRuntimeStore();
+    const timestamp = Date.now();
+    const orderId = "http-status-order";
+    f.runtime.sql("INSERT INTO orders(id,service,number,database_url,device_id,created_at,expires_at,status,received_otp,received_at,external_order_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+      .run(orderId, "fixture", "9000000099", "https://fixture.firebaseio.com", "device", timestamp, timestamp + 600000, "completed", "123456", timestamp, "provider-http-status");
+    f.runtime.sql("INSERT INTO otp_webhook_outbox(order_id,otp_key,otp,received_at) VALUES(?,?,?,?)")
+      .run(orderId, "sms", "123456", timestamp);
+    let calls = 0;
+    f.fetch = async () => {
+      calls++;
+      return { ok: false, status: 502, text: async () => "bad gateway" };
+    };
+    await f.context.deliverPendingOtpWebhooks();
+    await f.context.deliverPendingOtpWebhooks();
+    const row = f.runtime.sql("SELECT attempts,failed_at FROM otp_webhook_outbox WHERE order_id=?").get(orderId);
+    assert.equal(calls, 1, "HTTP 502 must not be retried");
+    assert.equal(row.attempts, 1);
+    assert(row.failed_at, "HTTP responses must be retained as terminal failures");
+  }
+  {
+    const f = serverFixture({ env: {
+      OTP_WEBHOOK_URL: "https://partner.test/callback",
+      OTP_WEBHOOK_SECRET: "fixture-webhook-secret"
+    } });
+    await f.context.getRuntimeStore();
+    const timestamp = Date.now();
+    const orderId = "network-retry-order";
+    f.runtime.sql("INSERT INTO orders(id,service,number,database_url,device_id,created_at,expires_at,status,received_otp,received_at,external_order_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+      .run(orderId, "fixture", "9000000100", "https://fixture.firebaseio.com", "device", timestamp, timestamp + 600000, "completed", "654321", timestamp, "provider-network-retry");
+    f.runtime.sql("INSERT INTO otp_webhook_outbox(order_id,otp_key,otp,received_at) VALUES(?,?,?,?)")
+      .run(orderId, "sms", "654321", timestamp);
+    let calls = 0;
+    f.fetch = async () => {
+      calls++;
+      throw new Error("simulated timeout");
+    };
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await f.context.deliverPendingOtpWebhooks();
+      f.runtime.sql("UPDATE otp_webhook_outbox SET next_attempt_at=0 WHERE order_id=?").run(orderId);
+    }
+    const row = f.runtime.sql("SELECT attempts,failed_at FROM otp_webhook_outbox WHERE order_id=?").get(orderId);
+    assert.equal(calls, 4, "Transport failures get only the initial attempt plus three retries");
+    assert.equal(row.attempts, 4);
+    assert(row.failed_at, "Transport failures become terminal after three retries");
   }
   {
     const f = serverFixture();

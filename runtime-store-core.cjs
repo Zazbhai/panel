@@ -180,7 +180,7 @@ class RuntimeStore {
       const result = this.sql("UPDATE orders SET webhook_order_id=? WHERE id=? AND (webhook_order_id IS NULL OR webhook_order_id=?)")
         .run(normalized, orderId, normalized);
       if (result.changes) {
-        this.sql("UPDATE otp_webhook_outbox SET failed_at=NULL,failure_code=NULL,next_attempt_at=0,claimed_until=0 WHERE order_id=? AND sent_at IS NULL")
+        this.sql("UPDATE otp_webhook_outbox SET attempts=0,failed_at=NULL,failure_code=NULL,next_attempt_at=0,claimed_until=0 WHERE order_id=? AND sent_at IS NULL")
           .run(orderId);
         return { ok: true, orderId, externalOrderId: normalized };
       }
@@ -193,7 +193,7 @@ class RuntimeStore {
       const order = this.sql("SELECT webhook_order_id,external_order_id FROM orders WHERE id=?").get(orderId);
       if (!order) return { ok: false, code: "ORDER_NOT_FOUND" };
       if (!order.webhook_order_id && !order.external_order_id) return { ok: false, code: "EXTERNAL_ORDER_ID_REQUIRED" };
-      const result = this.sql("UPDATE otp_webhook_outbox SET sent_at=NULL,next_attempt_at=?,claimed_until=0,failure_code=NULL,failed_at=NULL WHERE order_id=?")
+      const result = this.sql("UPDATE otp_webhook_outbox SET attempts=0,sent_at=NULL,next_attempt_at=?,claimed_until=0,failure_code=NULL,failed_at=NULL WHERE order_id=?")
         .run(now, orderId);
       return { ok: result.changes > 0, code: result.changes ? "REQUEUED" : "NO_SAVED_OTP" };
     });
@@ -213,6 +213,12 @@ class RuntimeStore {
       }
       throw error;
     }
+  }
+  findOrderByExternalId({ externalOrderId }) {
+    const normalized = String(externalOrderId || "").trim();
+    if (!normalized) return null;
+    return this.decode(this.sql("SELECT * FROM orders WHERE webhook_order_id=? OR external_order_id=? ORDER BY created_at DESC LIMIT 1")
+      .get(normalized, normalized));
   }
   activeOrders({ now = Date.now(), limit = 500, after = null } = {}) {
     const pageLimit = Math.min(1000, Math.max(1, Number(limit) || 500));
@@ -255,9 +261,10 @@ class RuntimeStore {
     const entry = this.sql("SELECT attempts FROM otp_webhook_outbox WHERE order_id=? AND otp_key=?").get(orderId, otpKey);
     if (!entry) return false;
     const attempts = entry.attempts + 1;
+    const terminal = permanent || attempts >= 4;
     const delay = Math.min(300000, 1000 * (2 ** Math.min(attempts - 1, 8)));
     this.sql("UPDATE otp_webhook_outbox SET attempts=?,next_attempt_at=?,claimed_until=0,sent_at=?,failure_code=?,failed_at=? WHERE order_id=? AND otp_key=?")
-      .run(attempts, sent || permanent ? now : now + delay, sent ? now : null, sent ? null : failureCode, permanent ? now : null, orderId, otpKey);
+      .run(attempts, sent || terminal ? now : now + delay, sent ? now : null, sent ? null : failureCode, terminal ? now : null, orderId, otpKey);
     return true;
     });
   }
