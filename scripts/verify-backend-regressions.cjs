@@ -807,11 +807,12 @@ function completedOrder() {
     const order = completedOrder();
     order.expiresAt = Date.now() + 600000;
     f.setRotation({ databaseUrls: ["https://fixture.firebaseio.com"], serviceUsage: {}, orders: [order] });
+    f.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
     const result = await f.request(`/stubs/handler_api.php?action=getStatus&id=${order.orderId}&api_key=${f.apiKey}`);
     assert.equal(result.status, 200);
     assert.equal(result.body, "STATUS_OK:123456");
-    assert.equal(f.requests.length, 0,
-      "Completed orders must return saved OTPs without requiring Firebase or service-config reads");
+    assert.equal(f.requests.length, 1,
+      "Unexpired completed orders must recheck Firebase so later OTPs can be discovered");
   }
   {
     const f = serverFixture({ env: { OTP_WEBHOOK_ENABLED: "false" } });
@@ -823,13 +824,20 @@ function completedOrder() {
     f.files.set([...f.files.keys()].find((name) => name.endsWith("services.json")), JSON.stringify([{
       id: "fixture", name: "fixture", enabled: true, template: "Code [OTP]"
     }]));
-    f.fetch = async (url) => ({ ok: true, status: 200, json: async () => ({
-      sms: { message: "Your Code 654321", timestamp: now }
-    }) });
+    let messages = { sms: { message: "Your Code 654321", timestamp: now } };
+    f.fetch = async (url) => ({ ok: true, status: 200, json: async () => messages });
     const result = await f.request(`/stubs/handler_api.php?action=getStatus&id=${order.orderId}&api_key=${f.apiKey}`);
     assert.equal(result.status, 200);
     assert.equal(result.body, "STATUS_OK:654321",
       "Disabling webhook polling must preserve traditional getStatus OTP polling");
+    messages = {
+      ...messages,
+      sms2: { message: "Your Code 777888", timestamp: now + 500 }
+    };
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    const second = await f.request(`/stubs/handler_api.php?action=getStatus&id=${order.orderId}&api_key=${f.apiKey}`);
+    assert.equal(second.body, "STATUS_OK:777888",
+      "Traditional getStatus polling must continue discovering later OTPs for an unexpired order");
   }
   {
     const f = serverFixture({ env: {

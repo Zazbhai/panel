@@ -3666,10 +3666,9 @@ async function handleLocalOtpRequest(requestUrl, response) {
     sendText(response, 200, "STATUS_CANCEL");
     return;
   }
-  if (action === "getStatus" && reservation.receivedOtp !== null) {
-    sendText(response, 200, await getStatusOkText(reservation));
-    return;
-  }
+  // Keep polling while the order is unexpired even after the first OTP. Some
+  // providers send multiple codes for one order; returning the saved code here
+  // would prevent later messages from ever being discovered by getStatus.
   if (reservation.expiresAt <= Date.now()) {
     sendText(response, 200, reservation.receivedOtp !== null
       ? await getStatusOkText(reservation)
