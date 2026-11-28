@@ -22,6 +22,7 @@ class RuntimeStore {
       + "CREATE INDEX IF NOT EXISTS orders_demand ON orders(created_at DESC,service);"
       + "CREATE TABLE IF NOT EXISTS otps(order_id TEXT NOT NULL REFERENCES orders(id),key TEXT NOT NULL,code TEXT NOT NULL,received_at INTEGER NOT NULL,message_key TEXT,PRIMARY KEY(order_id,key));"
       + "CREATE TABLE IF NOT EXISTS otp_webhook_outbox(order_id TEXT NOT NULL REFERENCES orders(id),otp_key TEXT NOT NULL,otp TEXT NOT NULL,received_at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER NOT NULL DEFAULT 0,claimed_until INTEGER NOT NULL DEFAULT 0,sent_at INTEGER,failure_code TEXT,failed_at INTEGER,full_text TEXT,PRIMARY KEY(order_id,otp_key));"
+      + "CREATE INDEX IF NOT EXISTS otp_webhook_outbox_pending ON otp_webhook_outbox(received_at) WHERE sent_at IS NULL AND failed_at IS NULL;"
       + "CREATE INDEX IF NOT EXISTS otps_recent ON otps(received_at DESC);"
       + "CREATE TABLE IF NOT EXISTS messages(order_id TEXT NOT NULL REFERENCES orders(id),key TEXT NOT NULL,timestamp INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(order_id,key));"
       + "CREATE TABLE IF NOT EXISTS service_locks(service TEXT NOT NULL,number TEXT NOT NULL,locked_at INTEGER NOT NULL,PRIMARY KEY(service,number));"
@@ -235,8 +236,8 @@ class RuntimeStore {
     return this.transaction(() => {
       const entries = this.sql("SELECT p.order_id AS local_order_id,COALESCE(o.webhook_order_id,o.external_order_id,o.id) AS external_order_id,"
         + "o.service,p.otp_key AS otpKey,p.otp,p.full_text AS fullText,"
-        + "(SELECT m.payload FROM messages m JOIN otps t ON t.order_id=p.order_id AND t.key=p.otp_key "
-        + "WHERE m.order_id=p.order_id AND m.key=t.message_key LIMIT 1) AS messagePayload,"
+        + "CASE WHEN p.full_text IS NULL THEN (SELECT m.payload FROM messages m JOIN otps t ON t.order_id=p.order_id AND t.key=p.otp_key "
+        + "WHERE m.order_id=p.order_id AND m.key=t.message_key LIMIT 1) END AS messagePayload,"
         + "p.received_at AS receivedAt,p.attempts FROM otp_webhook_outbox p "
         + "JOIN orders o ON o.id=p.order_id WHERE p.sent_at IS NULL AND p.failed_at IS NULL AND p.next_attempt_at<=? AND p.claimed_until<=? "
         + "ORDER BY p.received_at LIMIT ?")
@@ -479,6 +480,34 @@ class RuntimeStore {
       + "AND NOT EXISTS(SELECT 1 FROM leases r WHERE r.number=n.number AND r.expires_at>?) LIMIT ?)")
       .get(now - onlineTtl, now - mappingTtl, now - onlineTtl, JSON.stringify(databases),
         service, cycle, service, now, Math.min(5000, Math.max(1, limit))).n;
+  }
+  serviceStockDiagnostics({ service, databases = null, now = Date.now(), onlineTtl = 30000,
+    mappingTtl = 86400000 }) {
+    databases ||= this.metadata()?.databaseUrls || [];
+    if (!databases.length) {
+      return { mapped: 0, freshMapped: 0, freshOnline: 0, serviceLocked: 0,
+        attemptedThisCycle: 0, leased: 0, eligible: 0 };
+    }
+    const cycle = this.sql("SELECT cycle FROM service_cycles WHERE service=?").get(service)?.cycle || 0;
+    return this.sql("WITH stock AS (SELECT n.number,"
+      + "MAX(CASE WHEN n.verified_at>? THEN 1 ELSE 0 END) AS fresh_mapping,"
+      + "MAX(CASE WHEN n.online=1 AND n.checked_at>? AND n.verified_at>? THEN 1 ELSE 0 END) AS fresh_device_online,"
+      + "MAX(CASE WHEN n.online=1 AND n.checked_at>? AND n.verified_at>? AND EXISTS("
+      + "SELECT 1 FROM database_checks d WHERE d.database_url=n.database_url AND d.checked_at>?) THEN 1 ELSE 0 END) AS fresh_online,"
+      + "EXISTS(SELECT 1 FROM service_locks l WHERE l.service=? AND l.number=n.number) AS locked,"
+      + "EXISTS(SELECT 1 FROM service_usage u WHERE u.service=? AND u.number=n.number AND u.cycle=?) AS attempted,"
+      + "EXISTS(SELECT 1 FROM leases r WHERE r.number=n.number AND r.expires_at>?) AS leased "
+      + "FROM numbers n WHERE n.database_url IN (SELECT value FROM json_each(?)) GROUP BY n.number) "
+      + "SELECT COUNT(*) AS mapped,COALESCE(SUM(fresh_mapping),0) AS freshMapped,"
+      + "COALESCE(SUM(fresh_device_online),0) AS freshDeviceOnline,"
+      + "COALESCE(SUM(fresh_online),0) AS freshOnline,"
+      + "COALESCE(SUM(locked),0) AS serviceLocked,"
+      + "COALESCE(SUM(attempted),0) AS attemptedThisCycle,COALESCE(SUM(leased),0) AS leased,"
+      + "COALESCE(SUM(CASE WHEN fresh_online=1 AND locked=0 AND attempted=0 AND leased=0 THEN 1 ELSE 0 END),0) AS eligible "
+      + "FROM stock")
+      .get(now - mappingTtl, now - onlineTtl, now - mappingTtl,
+        now - onlineTtl, now - mappingTtl, now - onlineTtl,
+        service, service, cycle, now, JSON.stringify(databases));
   }
   recordDatabaseCheck({ database, now = Date.now() }) {
     this.sql("INSERT INTO database_checks VALUES(?,?) ON CONFLICT(database_url) DO UPDATE SET checked_at=excluded.checked_at")

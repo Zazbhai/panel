@@ -274,7 +274,10 @@ async function bulkDatabaseRegistration() {
     });
     assert.equal(response.status, 200);
     assert.equal(JSON.parse(response.body).added, 1000);
-    assert.equal(highest, capacity, "Actual upstream concurrency must match the configured capacity");
+    const reserve = Math.min(capacity - 1, Math.min(64, Math.max(2, Math.ceil(capacity * 0.25))));
+    const expectedBackgroundCapacity = capacity - reserve;
+    assert.equal(highest, expectedBackgroundCapacity,
+      "Background URL checks must preserve configured foreground read capacity");
   }
   console.log("PASS: 1,000-URL batches respect a cap of 3 and reach 1,000 simultaneous checks when configured.");
 }
@@ -346,6 +349,33 @@ function databaseStockBreakdown() {
       [0, 0, 0, 0, 0]
     );
     assert.equal(noStock.checkedAt, now);
+  } finally { store.close(); }
+}
+
+function serviceStockDiagnostics() {
+  const store = new RuntimeStore(":memory:");
+  try {
+    const database = "https://diagnostics.firebaseio.com";
+    const now = Date.now();
+    store.initialize({ initialized: true, databaseUrls: [database] });
+    const entries = ["ready", "leased", "locked", "attempted", "offline"].map((deviceId, index) => ({
+      database, deviceId, number: String(9666666700 + index), now, verifiedAt: now
+    }));
+    store.rememberBatch(entries);
+    store.markDatabaseOnline({ database,
+      onlineDeviceIds: entries.slice(0, 4).map((entry) => entry.deviceId), now });
+    assert(store.claim({ service: "other", candidate: entries[1] }));
+    store.lock("diagnostic-service", entries[2].number, now);
+    store.sql("INSERT INTO service_cycles VALUES(?,?,?)").run("diagnostic-service", 1, database);
+    store.sql("INSERT INTO service_usage VALUES(?,?,?)").run(
+      "diagnostic-service", entries[3].number, 1);
+    assert.deepEqual({ ...store.serviceStockDiagnostics({ service: "diagnostic-service", onlineTtl: 60000 }) }, {
+      mapped: 5, freshMapped: 5, freshDeviceOnline: 4, freshOnline: 4,
+      serviceLocked: 1, attemptedThisCycle: 1, leased: 1, eligible: 1
+    }, "Service diagnostics distinguish global stock from actually eligible numbers");
+    store.recordDatabaseCheck({ database, now: now - 120000 });
+    assert.equal(store.serviceStockDiagnostics({ service: "diagnostic-service", onlineTtl: 60000 }).eligible, 0,
+      "Stale whole-database verification must not count as allocatable stock");
   } finally { store.close(); }
 }
 
@@ -436,5 +466,5 @@ async function briefWriteLock() {
 }
 
 (async () => {
-  readyEligibility(); databaseStockBreakdown(); emptySnapshotSafety(); await briefWriteLock(); await diskBurst(); await stockCache(); await manualFreshStockCheck(); await manualFreshStockFailures(); await bulkDatabaseRegistration(); await readyApi(); await stockUi();
+  readyEligibility(); databaseStockBreakdown(); serviceStockDiagnostics(); emptySnapshotSafety(); await briefWriteLock(); await diskBurst(); await stockCache(); await manualFreshStockCheck(); await manualFreshStockFailures(); await bulkDatabaseRegistration(); await readyApi(); await stockUi();
 })().catch((error) => { console.error(error); process.exitCode = 1; });

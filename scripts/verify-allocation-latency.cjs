@@ -399,6 +399,27 @@ function configureService(f) {
       "An API read queued during global inventory prefetch must run before queued background reads");
   }
   {
+    const f = serverFixture({ env: { MAX_CONCURRENT_DATABASE_READS: "4" } });
+    let release;
+    const hold = new Promise((resolve) => { release = resolve; });
+    let backgroundStarted = 0;
+    const background = Array.from({ length: 3 }, () => f.context.withDatabaseReadSlot(async () => {
+      backgroundStarted++;
+      await hold;
+    }, null, 1));
+    await turn();
+    assert.equal(backgroundStarted, 2,
+      "Background reads must stop at the configured foreground reserve");
+    let foregroundStarted = false;
+    const foreground = f.context.withDatabaseReadSlot(async () => { foregroundStarted = true; });
+    await turn();
+    assert.equal(foregroundStarted, true,
+      "A foreground read must start while inventory reads are still in progress");
+    release();
+    await Promise.all([...background, foreground]);
+    assert.equal(backgroundStarted, 3, "Queued background work should continue after capacity is released");
+  }
+  {
     const f = await inventoryFixture(4);
     f.fetch = async (url) => {
       assert(url.startsWith(database + "/clients/device-"), "Allocation must verify saved device IDs");

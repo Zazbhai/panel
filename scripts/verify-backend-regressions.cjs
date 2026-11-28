@@ -899,9 +899,8 @@ function completedOrder() {
     await f.context.pollOrdersForWebhook();
     assert.deepEqual(payload, {
       external_order_id: order.orderId,
-      otp: "654321",
-      full_text: "Your Fixture code is 654321"
-    }, "Full text enabled services must include the complete SMS in webhook payloads");
+      otp: "Your Fixture code is 654321"
+    }, "Full text enabled services must send the complete SMS in otp without a separate field");
   }
   {
     const f = serverFixture();
@@ -921,6 +920,9 @@ function completedOrder() {
       .run(orderId, "fixture", "9000000099", "https://fixture.firebaseio.com", "device", timestamp, timestamp + 600000, "completed", "123456", timestamp, "provider-http-status");
     f.runtime.sql("INSERT INTO otp_webhook_outbox(order_id,otp_key,otp,received_at) VALUES(?,?,?,?)")
       .run(orderId, "sms", "123456", timestamp);
+    let statusReads = 0;
+    const originalStatus = f.runtime.otpWebhookStatus.bind(f.runtime);
+    f.runtime.otpWebhookStatus = (...args) => { statusReads++; return originalStatus(...args); };
     let calls = 0;
     f.fetch = async () => {
       calls++;
@@ -930,8 +932,31 @@ function completedOrder() {
     await f.context.deliverPendingOtpWebhooks();
     const row = f.runtime.sql("SELECT attempts,failed_at FROM otp_webhook_outbox WHERE order_id=?").get(orderId);
     assert.equal(calls, 1, "HTTP 502 must not be retried");
+    assert.equal(statusReads, 0, "The delivery loop must not scan full outbox totals on each tick");
     assert.equal(row.attempts, 1);
     assert(row.failed_at, "HTTP responses must be retained as terminal failures");
+  }
+  {
+    const f = serverFixture({ env: {
+      OTP_WEBHOOK_URL: "https://partner.test/callback",
+      OTP_WEBHOOK_SECRET: "fixture-webhook-secret",
+      OTP_WEBHOOK_BATCH_SIZE: "1"
+    } });
+    await f.context.getRuntimeStore();
+    const timestamp = Date.now();
+    let calls = 0;
+    f.fetch = async () => { calls++; return { ok: true, status: 200, text: async () => "ok" }; };
+    for (let index = 0; index < 2; index++) {
+      const orderId = `bounded-batch-${index}`;
+      f.runtime.sql("INSERT INTO orders(id,service,number,database_url,device_id,created_at,expires_at,status,received_otp,received_at,external_order_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+        .run(orderId, "fixture", String(index), "https://fixture.firebaseio.com", "device", timestamp + index,
+          timestamp + 600000, "completed", "123456", timestamp + index, `provider-${index}`);
+      f.runtime.sql("INSERT INTO otp_webhook_outbox(order_id,otp_key,otp,received_at) VALUES(?,?,?,?)")
+        .run(orderId, "sms", "123456", timestamp + index);
+    }
+    await f.context.deliverPendingOtpWebhooks();
+    assert.equal(calls, 1, "A drain tick must only claim the configured bounded batch");
+    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM otp_webhook_outbox WHERE sent_at IS NOT NULL").get().n, 1);
   }
   {
     const f = serverFixture({ env: {

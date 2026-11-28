@@ -76,7 +76,14 @@ const maximumSharedDatabaseJsonEntryBytes = 1024 * 1024;
 const maximumSharedDatabaseJsonCacheBytes = 8 * 1024 * 1024;
 const sharedDatabaseJsonCacheLimit = 256;
 const maximumConcurrentDatabaseReads = readPositiveIntegerEnv("MAX_CONCURRENT_DATABASE_READS", 32, 1, 1000);
-const backgroundDatabaseReadLimit = Math.max(1, maximumConcurrentDatabaseReads - Math.min(2, maximumConcurrentDatabaseReads - 1));
+// Reserve enough shared Firebase capacity for live allocation and OTP polling
+// while a discovery sweep fans out across the database rotation.
+const defaultForegroundDatabaseReadReserve = Math.min(64, Math.max(2, Math.ceil(maximumConcurrentDatabaseReads * 0.25)));
+const foregroundDatabaseReadReserve = Math.min(maximumConcurrentDatabaseReads - 1, readPositiveIntegerEnv(
+  "FOREGROUND_DATABASE_READ_RESERVE", defaultForegroundDatabaseReadReserve, 1,
+  Math.max(1, maximumConcurrentDatabaseReads - 1)
+));
+const backgroundDatabaseReadLimit = Math.max(1, maximumConcurrentDatabaseReads - foregroundDatabaseReadReserve);
 const numberStatusCheckConcurrency = Math.max(1, Math.min(3, maximumConcurrentDatabaseReads));
 const numberStatusCheckDeviceConcurrency = readPositiveIntegerEnv(
   "NUMBER_STATUS_CHECK_DEVICE_CONCURRENCY", 4, 1, 16
@@ -152,6 +159,7 @@ const otpWebhookSecret = process.env.OTP_WEBHOOK_SECRET || "";
 const otpWebhookIntervalMs = readPositiveIntegerEnv("OTP_WEBHOOK_POLL_INTERVAL_MS", 5000, 1000, 60000);
 const otpWebhookConcurrency = readPositiveIntegerEnv("OTP_WEBHOOK_POLL_CONCURRENCY", 4, 1, 16);
 const otpWebhookDeliveryConcurrency = readPositiveIntegerEnv("OTP_WEBHOOK_DELIVERY_CONCURRENCY", 8, 1, 32);
+const otpWebhookBatchSize = readPositiveIntegerEnv("OTP_WEBHOOK_BATCH_SIZE", 100, 1, 200);
 const failedLoginAttempts = new Map();
 const activeNumberCache = new Map();
 const numberPools = new Map();
@@ -186,13 +194,13 @@ let otpWebhookDeliveryTimer = null;
 let otpWebhookStartTimer = null;
 let otpWebhookPollPromise = null;
 let otpWebhookDeliveryPromise = null;
-let otpWebhookQueueLogSignature = "";
 let otpWebhookQueueLogAt = 0;
 let otpWebhookPollLogAt = 0;
 let priorityStockPromise = null;
 let priorityServiceRankCache = null;
 let priorityStockScanCursor = 0;
 const priorityStockServices = new Set();
+const noNumberLogAt = new Map();
 let priorityStockState = { status: "idle", checkedAt: null, services: [] };
 let numberMappingPrefetchWatchdogTimer = null;
 let inventoryWorkerLockHandle = null;
@@ -276,6 +284,23 @@ function sendText(response, statusCode, text) {
     "Cache-Control": "no-store"
   });
   response.end(text);
+}
+
+function logNoNumberResponse(service, reason) {
+  const now = Date.now();
+  if ((noNumberLogAt.get(service) || 0) > now - 30000) return;
+  noNumberLogAt.set(service, now);
+  while (noNumberLogAt.size > 500) noNumberLogAt.delete(noNumberLogAt.keys().next().value);
+  void getRuntimeStore()
+    .then((store) => store.call("serviceStockDiagnostics", {
+      service: normalizeServiceName(service).toLowerCase(),
+      onlineTtl: activeClientsCacheTtlMs,
+      mappingTtl: 86400000
+    }))
+    .then((inventory) => {
+      console.warn(`[getNumber] NO_NUMBERS for ${service}: ${reason}; service inventory ${JSON.stringify(inventory)}.`);
+    })
+    .catch((error) => console.warn(`[getNumber] NO_NUMBERS for ${service}: ${reason}; inventory diagnostics unavailable (${error.code || error.name || "storage error"}).`));
 }
 
 function makeAbortError(message = "The number request timed out before a number was reserved.") {
@@ -652,7 +677,7 @@ async function validateAndPingRotatingDatabases(values, knownValues = []) {
             return { url, reason: "Firebase returned invalid or oversized JSON" };
           }
           return { url, working: true };
-        });
+        }, null, 1);
       } catch (error) {
         return {
           url,
@@ -704,7 +729,7 @@ async function pingDatabaseUrl(url) {
         return { ok: false, reason: "Firebase returned invalid or oversized JSON." };
       }
       return { ok: true };
-    });
+    }, null, 1);
   } catch (error) {
     return {
       ok: false,
@@ -1161,8 +1186,13 @@ async function deliverPendingOtpWebhooks() {
 
 async function deliverPendingOtpWebhooksOnce() {
   const store = await getRuntimeStore();
-  const status = await store.call("otpWebhookStatus");
-  const pending = await store.call("pendingOtpWebhooks", { limit: 500 });
+  // Claim a bounded batch without counting the entire outbox on every
+  // one-second drain tick. Detailed totals remain available on the status API.
+  const pending = await store.call("pendingOtpWebhooks", { limit: otpWebhookBatchSize });
+  if (pending.length && Date.now() - otpWebhookQueueLogAt >= 30000) {
+    console.log(`[OTP webhook] delivery batch: ${pending.length} item(s) ready.`);
+    otpWebhookQueueLogAt = Date.now();
+  }
   let fullTextServices = new Set();
   if (pending.length) {
     try {
@@ -1172,14 +1202,6 @@ async function deliverPendingOtpWebhooksOnce() {
         .map((service) => normalizeServiceName(service.name).toLowerCase()));
     } catch (error) {
       console.error("Could not load full-text settings for OTP webhook delivery:", error.message);
-    }
-  }
-  const queueSignature = `${pending.length}:${status.localIdFallback}:${status.permanentFailed}:${status.sent}:${status.pending}`;
-  if (pending.length || status.localIdFallback || status.unlinked) {
-    if (queueSignature !== otpWebhookQueueLogSignature || Date.now() - otpWebhookQueueLogAt >= 30000) {
-      console.log(`[OTP webhook] queue: ${pending.length} ready, ${status.localIdFallback} using dashboard order ID, ${status.permanentFailed} permanent failures, ${status.sent} sent, ${status.pending} pending total.`);
-      otpWebhookQueueLogSignature = queueSignature;
-      otpWebhookQueueLogAt = Date.now();
     }
   }
   for (let index = 0; index < pending.length; index += otpWebhookDeliveryConcurrency) {
@@ -1194,7 +1216,7 @@ async function deliverPendingOtpWebhooksOnce() {
           try { fullText = getMessageText(JSON.parse(item.messagePayload)); }
           catch { /* malformed legacy message history */ }
         }
-        if (fullText) payload.full_text = fullText;
+        if (fullText) payload.otp = fullText;
         else console.warn(`[OTP webhook] Full text is enabled for ${item.service}, but no saved message text was found for ${item.external_order_id}.`);
       }
       const attempt = item.attempts + 1;
@@ -2377,7 +2399,7 @@ async function readRotatingDeviceStats() {
     const batch = databaseUrls.slice(index, index + databasePingConcurrency);
     const results = await Promise.allSettled(batch.map(async (url) => ({
       url,
-      records: await fetchDatabaseJson(`${url}/clients.json`)
+      records: await fetchDatabaseJson(`${url}/clients.json`, 15000, null, null, 1)
     })));
     for (let offset = 0; offset < results.length; offset += 1) {
       const result = results[offset];
@@ -3345,6 +3367,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
     } catch (error) {
       clearTimeout(allocationTimer);
       if (error.code === "ALLOCATION_TIMEOUT" || Date.now() >= allocationDeadline) {
+        logNoNumberResponse(services[0].trim(), "timed out while loading service settings");
         sendText(response, 200, "NO_NUMBERS");
         return;
       }
@@ -3387,6 +3410,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
                   recentOrdersCache = null;
                 }
                 clearTimeout(allocationTimer);
+                logNoNumberResponse(service, "the linked client order could not be activated");
                 sendText(response, 200, "NO_NUMBERS");
                 return;
               }
@@ -3406,6 +3430,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
                 console.warn(`[Partner order verify] ${externalOrderId} not found, but local order ${existingOrder.orderId} was retained (${cleanup.code}).`);
               }
               clearTimeout(allocationTimer);
+              logNoNumberResponse(service, "the client reports that the linked order does not exist");
               sendText(response, 200, "NO_NUMBERS");
               return;
             }
@@ -3417,6 +3442,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
             return;
           }
           clearTimeout(allocationTimer);
+          logNoNumberResponse(service, "the linked order is expired or no longer reusable");
           sendText(response, 200, "NO_NUMBERS");
           return;
         }
@@ -3452,6 +3478,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
         try { await allocationWork; } catch { /* timed out work must settle before its response */ }
       }
       if (error.code === "ALLOCATION_TIMEOUT" || Date.now() >= allocationDeadline) {
+        logNoNumberResponse(service, `allocation exceeded ${numberRequestTimeoutMs} ms`);
         sendText(response, 200, "NO_NUMBERS");
         return;
       }
@@ -3487,6 +3514,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
         }, { "Retry-After": String(Math.ceil(retryAfterMs / 1000)) });
         return;
       }
+      logNoNumberResponse(service, "no eligible saved number was found before the request deadline");
       sendText(response, 200, "NO_NUMBERS");
       return;
     }
@@ -3536,6 +3564,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
         } catch (error) {
           console.error(`[Partner order verify] Could not release missing local order ${reservation.orderId}:`, error.message);
         }
+        logNoNumberResponse(service, "the client verification API did not find the new order; its number was released");
         sendText(response, 200, "NO_NUMBERS");
         return;
       }
@@ -3559,6 +3588,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
           requestNumberPoolRefresh(service);
           recentOrdersCache = null;
         }
+        logNoNumberResponse(service, "the local order could not be activated after client verification");
         sendText(response, 200, "NO_NUMBERS");
         return;
       }
