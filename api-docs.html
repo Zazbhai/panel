@@ -365,14 +365,14 @@ pre { max-height: 420px; overflow: auto; padding: 16px; background: var(--soft);
     <section class="panel" aria-labelledby="requestNumberHeading">
       <h2 id="requestNumberHeading">Request a number</h2><p class="panel-note">Local endpoint: <code id="localEndpointBase"></code></p>
       <p>Returns a number inferred from an active device’s labeled SMS, which may differ from its SIM number. Databases are tried in rotation order.</p>
-      <p>The client must provide its own order ID, which this server verifies with the client before returning a number.</p>
+      <p><code>external_order_id</code> is optional. If supplied, this server verifies that ID with the client before returning a number. Without it, the server allocates normally and returns its local order ID, which the client should save for status checks and webhook matching.</p>
       <p class="endpoint">GET <span data-local-action="getNumber"></span></p>
       <p>Reservations expire automatically after 10 minutes unless cancelled earlier. Each number is allocated once per service per cycle. An OTP permanently locks the number for that service; other services can still use it. Numbers without an OTP may be reused after the cycle. Allocations and locks appear in Recent orders.</p>
       <dl class="params">
         <dt>api_key</dt><dd>Required. Dashboard key from the API access panel.</dd>
         <dt>action</dt><dd>Required. <code>getNumber</code>.</dd>
         <dt>service</dt><dd>Required. A configured service name in lowercase, e.g. <code>flipkart</code>. Unknown names return <code>BAD_SERVICE</code>. The name does not filter device numbers.</dd>
-        <dt>external_order_id</dt><dd>Required. A unique order ID generated and stored by the client before this request. The server checks it with the client order verification API before returning an allocated number.</dd>
+        <dt>external_order_id</dt><dd>Optional. If supplied, a unique order ID already stored by the client. The server verifies it before returning an allocated number. If omitted, verification is skipped and the returned local order ID is used for subsequent status checks.</dd>
         <dt>country</dt><dd>Optional. Ignored.</dd>
         <dt>operator</dt><dd>Optional. Ignored.</dd>
         <dt>maxPrice</dt><dd>Optional. Ignored.</dd>
@@ -380,7 +380,7 @@ pre { max-height: 420px; overflow: auto; padding: 16px; background: var(--soft);
       <form class="provider-request" data-action="getNumber">
         <div class="request-fields">
           <label>Service name<input name="service" required value="flipkart"></label>
-          <label>Client order ID<input name="external_order_id" required value="demo-order-001" maxlength="128"></label>
+          <label>Client order ID (optional)<input name="external_order_id" value="" maxlength="128"></label>
         </div>
         <button type="submit">Get a number</button>
         <p class="request-status" role="status" aria-live="polite"></p>
@@ -390,10 +390,10 @@ pre { max-height: 420px; overflow: auto; padding: 16px; background: var(--soft);
       <pre>Success: ACCESS_NUMBER:&lt;unique_order_id&gt;:&lt;phone_number&gt;
 
 Errors:
-NO_NUMBERS  No inventory available.
+NO_NUMBERS  No eligible inventory, or a supplied client order ID could not be verified.
 BAD_SERVICE Missing service or not configured on the Services page.
-BAD_EXTERNAL_ORDER_ID Client order ID is required.
-ORDER_VERIFY_UNAVAILABLE Client verification is unavailable; retry with the same order ID.</pre>
+BAD_EXTERNAL_ORDER_ID A supplied client order ID is invalid.
+ORDER_VERIFY_UNAVAILABLE Client verification is unavailable; retry with the same order ID if one was supplied.</pre>
     </section>
 
     <section class="panel" aria-labelledby="getStatusHeading">
@@ -710,7 +710,7 @@ rebuy Unsuccessful source offline</pre>
   <script>
     const localEndpoint = `${window.location.origin}/stubs/handler_api.php`;
     const localActions = {
-      getNumber: "getNumber&service=$service&external_order_id=$external_order_id",
+      getNumber: "getNumber&service=$service",
       getStatus: "getStatus&id=$id",
       setStatus: "setStatus&status=$status&id=$id",
       rebuy: "rebuy&id=$id"
@@ -755,7 +755,10 @@ rebuy Unsuccessful source offline</pre>
           let response;
           if (isLocalAction) {
             const parameters = new URLSearchParams({ action });
-            for (const [name, value] of Object.entries(formValues)) parameters.set(name, value);
+            for (const [name, value] of Object.entries(formValues)) {
+              if (name === "external_order_id" && !String(value).trim()) continue;
+              parameters.set(name, value);
+            }
             response = await window.dashboardApiFetch(`${localEndpoint}?${parameters}`);
           } else {
             response = await window.dashboardApiFetch("/api/otp-provider", {

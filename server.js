@@ -3349,17 +3349,16 @@ async function handleLocalOtpRequest(requestUrl, response) {
       return;
     }
     const externalIds = requestUrl.searchParams.getAll("external_order_id");
-    if (externalIds.length > 1 || (externalIds.length === 1
-      && (!externalIds[0].trim() || externalIds[0].trim().length > 128 || /[\r\n]/.test(externalIds[0])))) {
+    if (externalIds.length > 1) {
       sendText(response, 400, "BAD_EXTERNAL_ORDER_ID");
       return;
     }
     const externalOrderId = externalIds[0]?.trim() || null;
-    if (partnerOrderVerifyRequired && !externalOrderId) {
+    if (externalOrderId && (externalOrderId.length > 128 || /[\r\n]/.test(externalIds[0]))) {
       sendText(response, 400, "BAD_EXTERNAL_ORDER_ID");
       return;
     }
-    if (partnerOrderVerifyRequired && !partnerOrderVerifyKey) {
+    if (externalOrderId && partnerOrderVerifyRequired && !partnerOrderVerifyKey) {
       sendJson(response, 503, {
         error: "Client order verification is not configured.",
         code: "ORDER_VERIFY_NOT_CONFIGURED"

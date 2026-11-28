@@ -387,12 +387,33 @@ function completedOrder() {
       PARTNER_ORDER_VERIFY_REQUIRED: "true",
       PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key"
     } });
-    const result = await f.request(`/stubs/handler_api.php?action=getNumber&service=fixture&api_key=${f.apiKey}`);
-    assert.equal(result.status, 400);
-    assert.equal(result.body, "BAD_EXTERNAL_ORDER_ID",
-      "Strict verification must reject number requests without the client's order ID");
-    assert.equal(f.requests.length, 0, "A request without an order ID must not allocate or query stock");
-    assert.equal(f.runtime, undefined, "Missing client order IDs must not create a local order");
+    const databaseUrl = "https://fixture.firebaseio.com";
+    const now = Date.now();
+    await f.context.getRuntimeStore();
+    f.setRotation({ databaseUrls: [databaseUrl], serviceUsage: {}, orders: [] });
+    const servicesPath = [...f.files.keys()].find((name) => name.endsWith("services.json"));
+    f.files.set(servicesPath, JSON.stringify([{
+      id: "fixture", name: "fixture", enabled: true,
+      templates: [{ text: "Code {{OTP}}", enabled: true }]
+    }]));
+    f.runtime.remember({ database: databaseUrl, deviceId: "optional-id-device", number: "9000000014",
+      now, verifiedAt: now });
+    f.runtime.recordDatabaseCheck({ database: databaseUrl, now });
+    f.fetch = async (url) => ({
+      ok: true, status: 200,
+      json: async () => String(url).includes("/clients/") ? { status: true } : null,
+      text: async () => "{}"
+    });
+    const result = await f.request(`/stubs/handler_api.php?action=getNumber&service=fixture&external_order_id=&api_key=${f.apiKey}`);
+    assert.equal(result.status, 200);
+    assert.equal(result.body.split(":")[2], "9000000014",
+      "getNumber must allocate without requiring external_order_id");
+    const orderId = result.body.split(":")[1];
+    assert.match(orderId, /^[a-f0-9]{24}$/);
+    assert.equal(f.requests.filter((url) => String(url).startsWith("https://candysms.website/")).length, 0,
+      "Without an external ID, no client order verification request is made");
+    assert.equal(f.runtime.getOrder(orderId).externalOrderId, null);
+    assert.equal(f.runtime.getOrder(orderId).status, "active");
   }
   {
     const f = serverFixture({ env: {
