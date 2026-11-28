@@ -355,9 +355,26 @@ function completedOrder() {
     const localOrderId = result.body.split(":")[1];
     assert.equal(f.runtime.getOrder(localOrderId).externalOrderId, "provider-order-verified",
       "The verified provider ID must be linked to the durable local order");
+    assert.equal(f.runtime.getOrder(localOrderId).status, "active",
+      "Only a client-confirmed order may transition to active");
   }
   {
-    const f = serverFixture({ env: { PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key" } });
+    const f = serverFixture({ env: {
+      PARTNER_ORDER_VERIFY_REQUIRED: "true",
+      PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key"
+    } });
+    const result = await f.request(`/stubs/handler_api.php?action=getNumber&service=fixture&api_key=${f.apiKey}`);
+    assert.equal(result.status, 400);
+    assert.equal(result.body, "BAD_EXTERNAL_ORDER_ID",
+      "Strict verification must reject number requests without the client's order ID");
+    assert.equal(f.requests.length, 0, "A request without an order ID must not allocate or query stock");
+    assert.equal(f.runtime, undefined, "Missing client order IDs must not create a local order");
+  }
+  {
+    const f = serverFixture({ env: {
+      PARTNER_ORDER_VERIFY_REQUIRED: "true",
+      PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key"
+    } });
     const databaseUrl = "https://fixture.firebaseio.com";
     const now = Date.now();
     await f.context.getRuntimeStore();
@@ -374,6 +391,7 @@ function completedOrder() {
       onlineIds: new Set(["missing-device"]), checkedIds: null, complete: true,
       expiresAt: Date.now() + 30000
     })`, f.context);
+    let remoteFound = false;
     f.fetch = async (url) => {
       if (String(url).startsWith(databaseUrl + "/clients.json")) {
         return { ok: true, status: 200, json: async () => ({ "missing-device": { status: true } }) };
@@ -381,24 +399,34 @@ function completedOrder() {
       if (String(url).startsWith(databaseUrl + "/messages/")) {
         return { ok: true, status: 200, json: async () => null };
       }
-      return { ok: true, status: 200, text: async () => JSON.stringify({ found: false }) };
+      return { ok: true, status: 200, text: async () => JSON.stringify(remoteFound
+        ? { found: true, order_id: "provider-order-missing", status: "active" }
+        : { found: false }) };
     };
     const result = await f.request(`/stubs/handler_api.php?action=getNumber&service=fixture&external_order_id=provider-order-missing&api_key=${f.apiKey}`);
     assert.equal(result.status, 200);
     assert.equal(result.body, "NO_NUMBERS",
       "A confirmed missing partner order must not receive an ACCESS_NUMBER");
-    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM orders").get().n, 1,
-      "The rejected local order is retained as an audit record");
-    const order = f.runtime.sql("SELECT * FROM orders").get();
-    assert.equal(order.status, "cancelled");
-    assert.equal(order.number_active, 0);
+    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM orders").get().n, 0,
+      "A confirmed missing client order must be removed locally");
     assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM leases").get().n, 0,
       "The missing order's number lease must be released");
     assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM service_locks").get().n, 0,
       "The missing order must release the service number lock");
+    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM service_usage").get().n, 0,
+      "The missing order's number must become available again for this service");
+    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM numbers").get().n, 1,
+      "Returning an order to stock must preserve its valid inventory mapping");
+    remoteFound = true;
+    const retried = await f.request(`/stubs/handler_api.php?action=getNumber&service=fixture&external_order_id=provider-order-missing&api_key=${f.apiKey}`);
+    assert.equal(retried.status, 200);
+    assert.equal(retried.body.split(":")[2], "9000000012",
+      "The released number can be allocated after the client order appears");
+    assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM orders").get().n, 1);
   }
   {
     const f = serverFixture({ env: {
+      PARTNER_ORDER_VERIFY_REQUIRED: "true",
       PARTNER_ORDER_VERIFY_KEY: "verify-fixture-key",
       PARTNER_ORDER_VERIFY_ATTEMPTS: "1"
     } });
@@ -437,6 +465,10 @@ function completedOrder() {
       "An inconclusive verification must not return an unverified number");
     const active = f.runtime.sql("SELECT * FROM orders WHERE external_order_id=?").get("provider-order-retry");
     assert(active, "The order stays linked while client verification is temporarily unavailable");
+    assert.equal(active.status, "pending_verification",
+      "Unverified orders must remain outside the active order feed");
+    assert.equal((await f.runtime.activeOrders()).some((order) => order.orderId === active.id), false,
+      "The OTP poller must not process an order before client verification succeeds");
     assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM leases WHERE order_id=?").get(active.id).n, 1,
       "The number stays reserved while verification is inconclusive");
     available = true;
@@ -445,6 +477,7 @@ function completedOrder() {
     assert.equal(recovered.body, `ACCESS_NUMBER:${active.id}:9000000013`,
       "A retried request should return the same verified order instead of allocating a duplicate");
     assert.equal(f.runtime.sql("SELECT COUNT(*) AS n FROM orders").get().n, 1);
+    assert.equal(f.runtime.getOrder(active.id).status, "active");
   }
   {
     const f = serverFixture();
@@ -740,6 +773,41 @@ function completedOrder() {
       OTP_WEBHOOK_SECRET: "fixture-webhook-secret"
     } });
     const now = Date.now();
+    await f.context.getRuntimeStore();
+    const cancelledOrder = { ...completedOrder(), orderId: "c".repeat(24), status: "active",
+      receivedOtp: null, receivedAt: null, receivedOtps: [], createdAt: now - 1000,
+      expiresAt: now + 600000 };
+    const expiredOrder = { ...completedOrder(), orderId: "d".repeat(24), status: "active",
+      receivedOtp: null, receivedAt: null, receivedOtps: [], createdAt: now - 1200000,
+      expiresAt: now + 600000, number: "9000000002" };
+    f.runtime.importOrder(cancelledOrder);
+    f.runtime.importOrder(expiredOrder);
+    const staleCancelled = f.runtime.getOrder(cancelledOrder.orderId);
+    const staleExpired = f.runtime.getOrder(expiredOrder.orderId);
+    assert.equal(f.runtime.setStatus({ id: cancelledOrder.orderId, status: "8" }), "ACCESS_CANCEL");
+    f.runtime.sql("UPDATE orders SET expires_at=? WHERE id=?").run(now - 1, expiredOrder.orderId);
+    const activeOrders = await f.runtime.activeOrders();
+    assert.equal(activeOrders.some((order) => [cancelledOrder.orderId, expiredOrder.orderId].includes(order.orderId)), false,
+      "Cancelled and expired orders are not selected by the recurring OTP poll");
+    f.fetch = async () => { throw new Error("Cancelled/expired orders must not read messages"); };
+    const services = { services: [{ name: "fixture", enabled: true, template: "Code [OTP]" }] };
+    await f.context.pollOneOrderForWebhook(staleCancelled, services);
+    await f.context.pollOneOrderForWebhook(staleExpired, services);
+    assert.equal(f.requests.length, 0,
+      "A stale poll batch must recheck status and skip cancelled or expired orders before fetching messages");
+    const cancelledStatus = await f.request(`/stubs/handler_api.php?action=getStatus&id=${cancelledOrder.orderId}&api_key=${f.apiKey}`);
+    const expiredStatus = await f.request(`/stubs/handler_api.php?action=getStatus&id=${expiredOrder.orderId}&api_key=${f.apiKey}`);
+    assert.equal(cancelledStatus.body, "STATUS_CANCEL");
+    assert.equal(expiredStatus.body, "STATUS_CANCEL");
+    assert.equal(f.requests.length, 0,
+      "Client getStatus requests must also avoid Firebase reads for cancelled and expired orders");
+  }
+  {
+    const f = serverFixture({ env: {
+      OTP_WEBHOOK_URL: "https://partner.test/callback",
+      OTP_WEBHOOK_SECRET: "fixture-webhook-secret"
+    } });
+    const now = Date.now();
     const order = { ...completedOrder(), status: "active", receivedOtp: null, receivedAt: null,
       receivedOtps: [], createdAt: now - 1000, expiresAt: now + 600000 };
     f.setRotation({ databaseUrls: ["https://fixture.firebaseio.com"], serviceUsage: {}, orders: [order] });
@@ -805,6 +873,35 @@ function completedOrder() {
     assert.equal(resentLink.status, 200);
     await f.context.deliverPendingOtpWebhooks();
     assert.equal(callbacks.length, 7, "A linked order's saved OTPs can be explicitly requeued");
+  }
+  {
+    const f = serverFixture({ env: {
+      OTP_WEBHOOK_URL: "https://partner.test/callback",
+      OTP_WEBHOOK_SECRET: "fixture-webhook-secret"
+    } });
+    const now = Date.now();
+    const order = { ...completedOrder(), orderId: "e".repeat(24), status: "active",
+      receivedOtp: null, receivedAt: null, receivedOtps: [], createdAt: now - 1000, expiresAt: now + 600000 };
+    f.setRotation({ databaseUrls: ["https://fixture.firebaseio.com"], serviceUsage: {}, orders: [order] });
+    f.files.set([...f.files.keys()].find((file) => file.endsWith("services.json")), JSON.stringify([{
+      id: "fixture", name: "fixture", enabled: true, template: "Code [OTP]", sendFullText: true
+    }]));
+    let payload = null;
+    f.fetch = async function (url, options) {
+      if (String(url) === "https://partner.test/callback") {
+        payload = JSON.parse(options.body);
+        return { ok: true, status: 200, text: async () => "ok" };
+      }
+      return { ok: true, status: 200, json: async () => ({
+        sms1: { message: "Your Fixture code is 654321", timestamp: now - 100 }
+      }) };
+    };
+    await f.context.pollOrdersForWebhook();
+    assert.deepEqual(payload, {
+      external_order_id: order.orderId,
+      otp: "654321",
+      full_text: "Your Fixture code is 654321"
+    }, "Full text enabled services must include the complete SMS in webhook payloads");
   }
   {
     const f = serverFixture();

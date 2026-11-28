@@ -21,7 +21,7 @@ class RuntimeStore {
       + "CREATE INDEX IF NOT EXISTS orders_received ON orders(received_at DESC);"
       + "CREATE INDEX IF NOT EXISTS orders_demand ON orders(created_at DESC,service);"
       + "CREATE TABLE IF NOT EXISTS otps(order_id TEXT NOT NULL REFERENCES orders(id),key TEXT NOT NULL,code TEXT NOT NULL,received_at INTEGER NOT NULL,message_key TEXT,PRIMARY KEY(order_id,key));"
-      + "CREATE TABLE IF NOT EXISTS otp_webhook_outbox(order_id TEXT NOT NULL REFERENCES orders(id),otp_key TEXT NOT NULL,otp TEXT NOT NULL,received_at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER NOT NULL DEFAULT 0,claimed_until INTEGER NOT NULL DEFAULT 0,sent_at INTEGER,failure_code TEXT,failed_at INTEGER,PRIMARY KEY(order_id,otp_key));"
+      + "CREATE TABLE IF NOT EXISTS otp_webhook_outbox(order_id TEXT NOT NULL REFERENCES orders(id),otp_key TEXT NOT NULL,otp TEXT NOT NULL,received_at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER NOT NULL DEFAULT 0,claimed_until INTEGER NOT NULL DEFAULT 0,sent_at INTEGER,failure_code TEXT,failed_at INTEGER,full_text TEXT,PRIMARY KEY(order_id,otp_key));"
       + "CREATE INDEX IF NOT EXISTS otps_recent ON otps(received_at DESC);"
       + "CREATE TABLE IF NOT EXISTS messages(order_id TEXT NOT NULL REFERENCES orders(id),key TEXT NOT NULL,timestamp INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(order_id,key));"
       + "CREATE TABLE IF NOT EXISTS service_locks(service TEXT NOT NULL,number TEXT NOT NULL,locked_at INTEGER NOT NULL,PRIMARY KEY(service,number));"
@@ -46,11 +46,12 @@ class RuntimeStore {
     const webhookColumns = this.db.prepare("PRAGMA table_info(otp_webhook_outbox)").all().map((column) => column.name);
     if (!webhookColumns.includes("failure_code")) this.db.exec("ALTER TABLE otp_webhook_outbox ADD COLUMN failure_code TEXT;");
     if (!webhookColumns.includes("failed_at")) this.db.exec("ALTER TABLE otp_webhook_outbox ADD COLUMN failed_at INTEGER;");
+    if (!webhookColumns.includes("full_text")) this.db.exec("ALTER TABLE otp_webhook_outbox ADD COLUMN full_text TEXT;");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS orders_external_id ON orders(external_order_id) WHERE external_order_id IS NOT NULL;");
     this.db.exec("CREATE INDEX IF NOT EXISTS numbers_ready_claim ON numbers(checked_at DESC,number) WHERE online=1;");
     const now = Date.now();
     this.db.prepare("DELETE FROM leases WHERE expires_at<=?").run(now);
-    this.db.prepare("UPDATE orders SET status='expired',number_active=0 WHERE status='active' AND expires_at<=?").run(now);
+    this.db.prepare("UPDATE orders SET status='expired',number_active=0 WHERE status IN ('active','pending_verification') AND expires_at<=?").run(now);
     const duplicate = this.db.prepare("SELECT 1 FROM orders WHERE status='active' GROUP BY number HAVING COUNT(*)>1 LIMIT 1").get();
     if (duplicate) {
       throw new Error("Runtime storage contains duplicate active orders for a number; allocation stopped to protect customers.");
@@ -129,7 +130,7 @@ class RuntimeStore {
   }
   expire(now = Date.now()) {
     this.sql("DELETE FROM leases WHERE expires_at<=?").run(now);
-    this.sql("UPDATE orders SET status='expired',number_active=0 WHERE status='active' AND expires_at<=?").run(now);
+    this.sql("UPDATE orders SET status='expired',number_active=0 WHERE status IN ('active','pending_verification') AND expires_at<=?").run(now);
   }
   allocationState(service) {
     this.expire();
@@ -233,7 +234,10 @@ class RuntimeStore {
   pendingOtpWebhooks({ now = Date.now(), limit = 100 } = {}) {
     return this.transaction(() => {
       const entries = this.sql("SELECT p.order_id AS local_order_id,COALESCE(o.webhook_order_id,o.external_order_id,o.id) AS external_order_id,"
-        + "p.otp_key AS otpKey,p.otp,p.received_at AS receivedAt,p.attempts FROM otp_webhook_outbox p "
+        + "o.service,p.otp_key AS otpKey,p.otp,p.full_text AS fullText,"
+        + "(SELECT m.payload FROM messages m JOIN otps t ON t.order_id=p.order_id AND t.key=p.otp_key "
+        + "WHERE m.order_id=p.order_id AND m.key=t.message_key LIMIT 1) AS messagePayload,"
+        + "p.received_at AS receivedAt,p.attempts FROM otp_webhook_outbox p "
         + "JOIN orders o ON o.id=p.order_id WHERE p.sent_at IS NULL AND p.failed_at IS NULL AND p.next_attempt_at<=? AND p.claimed_until<=? "
         + "ORDER BY p.received_at LIMIT ?")
         .all(now, now, Math.min(500, Math.max(1, Number(limit) || 100)));
@@ -659,7 +663,7 @@ class RuntimeStore {
       return null;
     });
   }
-  claimWithinTransaction({ service, candidate, now = Date.now(), duration = 600000, deadline = Infinity, mappingTtl = 86400000, onlineTtl = 3000 }) {
+  claimWithinTransaction({ service, candidate, now = Date.now(), duration = 600000, deadline = Infinity, mappingTtl = 86400000, onlineTtl = 3000, initialStatus = "active" }) {
     if (Date.now() >= deadline) {
       const error = new Error("Number allocation deadline exceeded.");
       error.code = "ALLOCATION_TIMEOUT"; throw error;
@@ -682,8 +686,10 @@ class RuntimeStore {
         error.code = "ALLOCATION_TIMEOUT"; throw error;
       }
     this.sql("DELETE FROM leases WHERE number=? AND expires_at<=?").run(candidate.number, now);
-    this.sql("INSERT INTO orders(id,service,number,database_url,device_id,created_at,expires_at,status,received_otp,received_at,number_active) VALUES(?,?,?,?,?,?,?,'active',NULL,NULL,1)")
-      .run(id, service, candidate.number, candidate.database, candidate.deviceId, now, now + duration);
+    if (!["active", "pending_verification"].includes(initialStatus)) throw new Error("Invalid initial order status.");
+    this.sql("INSERT INTO orders(id,service,number,database_url,device_id,created_at,expires_at,status,received_otp,received_at,number_active) VALUES(?,?,?,?,?,?,?,?,NULL,NULL,?)")
+      .run(id, service, candidate.number, candidate.database, candidate.deviceId, now, now + duration,
+        initialStatus, Number(initialStatus === "active"));
     this.sql("INSERT INTO leases VALUES(?,?,?)").run(candidate.number, id, now + duration);
     this.sql("INSERT INTO service_cycles VALUES(?,?,?) ON CONFLICT(service) DO UPDATE SET cycle=excluded.cycle,cursor_url=excluded.cursor_url")
       .run(service, cycle, candidate.database);
@@ -703,8 +709,14 @@ class RuntimeStore {
         this.sql("INSERT OR IGNORE INTO message_owners VALUES(?,?,?,?)").run(row.database_url, row.device_id, match.key, id);
         const otp = { code: match.code, receivedAt: match.timestamp, messageKey: match.key };
         const inserted = this.insertOtp(id, otp);
-        if (inserted) this.sql("INSERT OR IGNORE INTO otp_webhook_outbox(order_id,otp_key,otp,received_at) VALUES(?,?,?,?)")
-          .run(id, otp.messageKey || JSON.stringify([otp.code, otp.receivedAt]), otp.code, otp.receivedAt);
+        if (inserted) {
+          const fullText = match.message && typeof match.message === "object"
+            ? [match.message.message, match.message.body, match.message.text, match.message.msg, match.message.sms]
+              .find((value) => typeof value === "string" && value.length > 0) || null
+            : null;
+          this.sql("INSERT OR IGNORE INTO otp_webhook_outbox(order_id,otp_key,otp,received_at,full_text) VALUES(?,?,?,?,?)")
+            .run(id, otp.messageKey || JSON.stringify([otp.code, otp.receivedAt]), otp.code, otp.receivedAt, fullText);
+        }
         this.sql("INSERT OR IGNORE INTO messages VALUES(?,?,?,?)")
           .run(id, match.key, match.timestamp, JSON.stringify(match.message));
         this.lock(row.service, row.number, match.timestamp);
@@ -732,6 +744,25 @@ class RuntimeStore {
       return "ACCESS_RETRY_GET";
     });
   }
+  markPartnerOrderVerified({ orderId, externalOrderId, now = Date.now() }) {
+    return this.transaction(() => {
+      this.expire(now);
+      const row = this.sql("SELECT status,expires_at,external_order_id,webhook_order_id FROM orders WHERE id=?")
+        .get(orderId);
+      if (!row) return { ok: false, code: "ORDER_NOT_FOUND" };
+      const linkedId = row.external_order_id || row.webhook_order_id;
+      if (!linkedId || linkedId !== externalOrderId) return { ok: false, code: "ORDER_ID_MISMATCH" };
+      if (row.status === "active" || row.status === "completed") return { ok: true, code: "ALREADY_VERIFIED" };
+      if (row.status !== "pending_verification" || row.expires_at <= now) {
+        return { ok: false, code: "ORDER_NOT_PENDING_VERIFICATION" };
+      }
+      const lease = this.sql("SELECT 1 FROM leases WHERE order_id=? AND expires_at>?").get(orderId, now);
+      if (!lease) return { ok: false, code: "ORDER_LEASE_EXPIRED" };
+      this.sql("UPDATE orders SET status='active',number_active=1 WHERE id=? AND status='pending_verification'")
+        .run(orderId);
+      return { ok: true, code: "VERIFIED", orderId };
+    });
+  }
   unlockUnreceivedOrder({ orderId, partnerStatus, now = Date.now() }) {
     return this.transaction(() => {
       const order = this.sql("SELECT * FROM orders WHERE id=?").get(orderId);
@@ -757,6 +788,29 @@ class RuntimeStore {
         ok: lock.changes > 0 || usage > 0 || order.status === "active",
         code: "UNLOCKED", orderId, service: order.service, number: order.number
       };
+    });
+  }
+  discardUnverifiedOrder({ orderId }) {
+    return this.transaction(() => {
+      const order = this.sql("SELECT * FROM orders WHERE id=?").get(orderId);
+      if (!order) return { ok: false, code: "ORDER_NOT_FOUND" };
+      const hasOtp = order.received_otp !== null
+        || this.sql("SELECT 1 FROM otps WHERE order_id=? LIMIT 1").get(orderId)
+        || this.sql("SELECT 1 FROM otp_webhook_outbox WHERE order_id=? LIMIT 1").get(orderId)
+        || this.sql("SELECT 1 FROM messages WHERE order_id=? LIMIT 1").get(orderId);
+      if (hasOtp) return { ok: false, code: "ORDER_HAS_RECEIVED_ACTIVITY" };
+      const otherUsedOrder = this.sql("SELECT 1 FROM orders o LEFT JOIN otps p ON p.order_id=o.id "
+        + "WHERE o.service=? AND o.number=? AND o.id<>? AND (o.received_otp IS NOT NULL OR p.order_id IS NOT NULL) LIMIT 1")
+        .get(order.service, order.number, orderId);
+      if (otherUsedOrder) return { ok: false, code: "NUMBER_HAS_OTHER_OTP" };
+
+      this.sql("DELETE FROM leases WHERE order_id=?").run(orderId);
+      this.sql("DELETE FROM service_locks WHERE service=? AND number=?").run(order.service, order.number);
+      this.sql("DELETE FROM service_usage WHERE service=? AND number=?")
+        .run(order.service, order.number);
+      this.sql("DELETE FROM message_owners WHERE order_id=?").run(orderId);
+      this.sql("DELETE FROM orders WHERE id=?").run(orderId);
+      return { ok: true, code: "ORDER_REMOVED", orderId, service: order.service, number: order.number };
     });
   }
   updateOrderState({ id, numberActive, matches = [], now = Date.now() }) {

@@ -143,6 +143,8 @@ const partnerOrderVerifyKey = process.env.PARTNER_ORDER_VERIFY_KEY
   || process.env.PARTNER_ORDER_HISTORY_KEY
   || process.env.CANDYSMS_API_KEY
   || "";
+const partnerOrderVerifyRequired = !["false", "0", "no", "off"]
+  .includes(String(process.env.PARTNER_ORDER_VERIFY_REQUIRED ?? "true").trim().toLowerCase());
 const partnerOrderVerifyTimeoutMs = readPositiveIntegerEnv("PARTNER_ORDER_VERIFY_TIMEOUT_MS", 3000, 500, 10000);
 const partnerOrderVerifyAttempts = readPositiveIntegerEnv("PARTNER_ORDER_VERIFY_ATTEMPTS", 3, 1, 5);
 const otpWebhookUrl = process.env.OTP_WEBHOOK_URL || "";
@@ -1161,6 +1163,17 @@ async function deliverPendingOtpWebhooksOnce() {
   const store = await getRuntimeStore();
   const status = await store.call("otpWebhookStatus");
   const pending = await store.call("pendingOtpWebhooks", { limit: 500 });
+  let fullTextServices = new Set();
+  if (pending.length) {
+    try {
+      const configured = await readConfiguredServices();
+      fullTextServices = new Set(configured.services
+        .filter((service) => service.sendFullText === true)
+        .map((service) => normalizeServiceName(service.name).toLowerCase()));
+    } catch (error) {
+      console.error("Could not load full-text settings for OTP webhook delivery:", error.message);
+    }
+  }
   const queueSignature = `${pending.length}:${status.localIdFallback}:${status.permanentFailed}:${status.sent}:${status.pending}`;
   if (pending.length || status.localIdFallback || status.unlinked) {
     if (queueSignature !== otpWebhookQueueLogSignature || Date.now() - otpWebhookQueueLogAt >= 30000) {
@@ -1175,6 +1188,15 @@ async function deliverPendingOtpWebhooksOnce() {
       let permanent = false;
       let failureCode = null;
       const payload = { external_order_id: item.external_order_id, otp: item.otp };
+      if (fullTextServices.has(normalizeServiceName(item.service).toLowerCase())) {
+        let fullText = typeof item.fullText === "string" ? item.fullText : "";
+        if (!fullText && typeof item.messagePayload === "string") {
+          try { fullText = getMessageText(JSON.parse(item.messagePayload)); }
+          catch { /* malformed legacy message history */ }
+        }
+        if (fullText) payload.full_text = fullText;
+        else console.warn(`[OTP webhook] Full text is enabled for ${item.service}, but no saved message text was found for ${item.external_order_id}.`);
+      }
       const attempt = item.attempts + 1;
       console.log(`[OTP webhook] POST ${otpWebhookUrl} attempt ${attempt}: ${JSON.stringify(payload)}`);
       try {
@@ -1218,6 +1240,13 @@ async function deliverPendingOtpWebhooksOnce() {
 }
 
 async function pollOneOrderForWebhook(order, services) {
+  const store = await getRuntimeStore();
+  const currentOrder = await store.call("getOrder", order.orderId);
+  if (!currentOrder || !["active", "completed"].includes(currentOrder.status)
+    || currentOrder.expiresAt <= Date.now()) {
+    return;
+  }
+  order = currentOrder;
   const configured = services.services.find((item) => item
     && typeof item.name === "string"
     && normalizeServiceName(item.name).toLowerCase() === normalizeServiceName(order.service).toLowerCase());
@@ -1228,7 +1257,7 @@ async function pollOneOrderForWebhook(order, services) {
     );
     const matches = findMatchingMessages(messages, order.createdAt, configured, Math.min(Date.now(), order.expiresAt));
     if (!matches.length) return;
-    const updated = await (await getRuntimeStore()).call("updateOrderState", { id: order.orderId, matches });
+    const updated = await store.call("updateOrderState", { id: order.orderId, matches });
     if (updated?.receivedOtp) {
       recentOrdersCache = null;
       await deliverPendingOtpWebhooks();
@@ -2875,7 +2904,8 @@ async function findAvailableActiveNumber(
     try {
       readyOrder = await store.call("claimReady", {
         service, deadline: deadline - 100, duration: numberReservationDurationMs,
-        onlineTtl: activeClientsCacheTtlMs
+        onlineTtl: activeClientsCacheTtlMs,
+        initialStatus: options.initialStatus || "active"
       });
     } finally {
       if (typeof finishReadyCommit === "function") finishReadyCommit(Boolean(readyOrder));
@@ -2892,7 +2922,8 @@ async function findAvailableActiveNumber(
       try {
         order = await store.call("claimAny", {
           service, candidates, deadline: deadline - 100, now: Date.now(),
-          duration: numberReservationDurationMs, onlineTtl: activeClientsCacheTtlMs
+          duration: numberReservationDurationMs, onlineTtl: activeClientsCacheTtlMs,
+          initialStatus: options.initialStatus || "active"
         });
       } finally {
         if (typeof finishCommit === "function") finishCommit(Boolean(order));
@@ -3292,6 +3323,17 @@ async function handleLocalOtpRequest(requestUrl, response) {
       return;
     }
     const externalOrderId = externalIds[0]?.trim() || null;
+    if (partnerOrderVerifyRequired && !externalOrderId) {
+      sendText(response, 400, "BAD_EXTERNAL_ORDER_ID");
+      return;
+    }
+    if (partnerOrderVerifyRequired && !partnerOrderVerifyKey) {
+      sendJson(response, 503, {
+        error: "Client order verification is not configured.",
+        code: "ORDER_VERIFY_NOT_CONFIGURED"
+      });
+      return;
+    }
     const service = normalizeServiceName(services[0].trim()).toLowerCase();
     const allocationDeadline = Date.now() + numberRequestTimeoutMs;
     const allocationController = new AbortController();
@@ -3328,17 +3370,41 @@ async function handleLocalOtpRequest(requestUrl, response) {
             });
             return;
           }
-          if (["active", "completed"].includes(existingOrder.status) && existingOrder.expiresAt > Date.now()) {
+          if (["active", "completed", "pending_verification"].includes(existingOrder.status)
+            && existingOrder.expiresAt > Date.now()) {
             const verification = await verifyPartnerOrder(externalOrderId);
             if (verification.verified) {
+              const activated = await (await getRuntimeStore()).call("markPartnerOrderVerified", {
+                orderId: existingOrder.orderId, externalOrderId
+              });
+              if (!activated.ok) {
+                const cleanup = await (await getRuntimeStore()).call("discardUnverifiedOrder", {
+                  orderId: existingOrder.orderId
+                });
+                if (cleanup.ok) {
+                  requestReadyNumberQueueRefresh(service);
+                  requestNumberPoolRefresh(service);
+                  recentOrdersCache = null;
+                }
+                clearTimeout(allocationTimer);
+                sendText(response, 200, "NO_NUMBERS");
+                return;
+              }
               clearTimeout(allocationTimer);
               sendText(response, 200, `ACCESS_NUMBER:${existingOrder.orderId}:${existingOrder.number}`);
               return;
             }
             if (verification.missing) {
-              await (await getRuntimeStore()).call("unlockUnreceivedOrder", {
-                orderId: existingOrder.orderId, partnerStatus: "not_found"
+              const cleanup = await (await getRuntimeStore()).call("discardUnverifiedOrder", {
+                orderId: existingOrder.orderId
               });
+              if (cleanup.ok) {
+                requestReadyNumberQueueRefresh(service);
+                requestNumberPoolRefresh(service);
+                recentOrdersCache = null;
+              } else {
+                console.warn(`[Partner order verify] ${externalOrderId} not found, but local order ${existingOrder.orderId} was retained (${cleanup.code}).`);
+              }
               clearTimeout(allocationTimer);
               sendText(response, 200, "NO_NUMBERS");
               return;
@@ -3372,7 +3438,10 @@ async function handleLocalOtpRequest(requestUrl, response) {
     let reservation;
     let allocationWork;
     try {
-      allocationWork = findAvailableActiveNumber(service, allocationController.signal, null, allocationDeadline, { cachedOnly: true });
+      allocationWork = findAvailableActiveNumber(service, allocationController.signal, null, allocationDeadline, {
+        cachedOnly: true,
+        initialStatus: externalOrderId ? "pending_verification" : "active"
+      });
       reservation = await waitForAbortable(allocationWork, allocationController.signal);
       throwIfAborted(allocationController.signal);
     } catch (error) {
@@ -3455,10 +3524,15 @@ async function handleLocalOtpRequest(requestUrl, response) {
       const verification = await verifyPartnerOrder(externalOrderId);
       if (verification.missing) {
         try {
-          const cleanup = await (await getRuntimeStore()).call("unlockUnreceivedOrder", {
-            orderId: reservation.orderId, partnerStatus: "not_found"
+          const cleanup = await (await getRuntimeStore()).call("discardUnverifiedOrder", {
+            orderId: reservation.orderId
           });
-          console.warn(`[Partner order verify] ${externalOrderId} not found; local order ${reservation.orderId} released (${cleanup.code}).`);
+          console.warn(`[Partner order verify] ${externalOrderId} not found; local order ${reservation.orderId} ${cleanup.ok ? "removed and number returned to stock" : `retained (${cleanup.code})`}.`);
+          if (cleanup.ok) {
+            requestReadyNumberQueueRefresh(service);
+            requestNumberPoolRefresh(service);
+            recentOrdersCache = null;
+          }
         } catch (error) {
           console.error(`[Partner order verify] Could not release missing local order ${reservation.orderId}:`, error.message);
         }
@@ -3471,6 +3545,21 @@ async function handleLocalOtpRequest(requestUrl, response) {
           error: "The client order could not be verified yet. Retry shortly; its number remains reserved.",
           code: "ORDER_VERIFY_UNAVAILABLE"
         }, { "Retry-After": "1" });
+        return;
+      }
+      const activated = await (await getRuntimeStore()).call("markPartnerOrderVerified", {
+        orderId: reservation.orderId, externalOrderId
+      });
+      if (!activated.ok) {
+        const cleanup = await (await getRuntimeStore()).call("discardUnverifiedOrder", {
+          orderId: reservation.orderId
+        });
+        if (cleanup.ok) {
+          requestReadyNumberQueueRefresh(service);
+          requestNumberPoolRefresh(service);
+          recentOrdersCache = null;
+        }
+        sendText(response, 200, "NO_NUMBERS");
         return;
       }
     }

@@ -53,6 +53,7 @@ module.exports = function serverFixture(options = {}) {
     },
     __dirname: path.dirname(serverPath),
     process: { env: { DASHBOARD_API_KEY: apiKey, DASHBOARD_ADMIN_KEY: "synthetic-admin-key-".repeat(3),
+      PARTNER_ORDER_VERIFY_REQUIRED: "false",
       ...options.env } },
     Buffer, URL, URLSearchParams, AbortSignal, AbortController, console, setImmediate,
     setTimeout: () => ({ unref() {} }), clearTimeout() {},
