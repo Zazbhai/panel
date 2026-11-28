@@ -68,7 +68,15 @@ const numberStatusCheckDatabaseLimit = readPositiveIntegerEnv("NUMBER_STATUS_CHE
 // A full sweep spans many databases; keep each verified status usable long
 // enough for the leader to complete its next rolling pass.
 const activeClientsCacheTtlMs = readPositiveIntegerEnv("ACTIVE_CLIENT_STATUS_TTL_MS", 300000, 10000, 900000);
-const numberMessagesCacheTtlMs = 1000;
+// Coalesce rapid repeated getStatus reads while keeping OTP detection fresh.
+const numberMessagesCacheTtlMs = readPositiveIntegerEnv(
+  "NUMBER_MESSAGES_CACHE_TTL_MS", 1000, 250, 10000
+);
+// Message histories can grow large. A recent-key window keeps status polling
+// fast while retaining the legacy full-history mode when set to 0.
+const numberMessagesLimitToLast = readPositiveIntegerEnv(
+  "NUMBER_MESSAGES_LIMIT_TO_LAST", 0, 0, 5000
+);
 const sharedDatabaseErrorTtlMs = 750;
 const maximumDatabaseJsonBytes = 4 * 1024 * 1024;
 const maximumProviderResponseBytes = 1024 * 1024;
@@ -162,7 +170,7 @@ const otpWebhookEnabled = !["false", "0", "no", "off", "disabled"]
 const otpWebhookUrl = process.env.OTP_WEBHOOK_URL || "";
 const otpWebhookSecret = process.env.OTP_WEBHOOK_SECRET || "";
 const otpWebhookIntervalMs = readPositiveIntegerEnv("OTP_WEBHOOK_POLL_INTERVAL_MS", 5000, 1000, 60000);
-const otpWebhookConcurrency = readPositiveIntegerEnv("OTP_WEBHOOK_POLL_CONCURRENCY", 4, 1, 16);
+const otpWebhookConcurrency = readPositiveIntegerEnv("OTP_WEBHOOK_POLL_CONCURRENCY", 16, 1, 64);
 const otpWebhookDeliveryConcurrency = readPositiveIntegerEnv("OTP_WEBHOOK_DELIVERY_CONCURRENCY", 8, 1, 32);
 const otpWebhookBatchSize = readPositiveIntegerEnv("OTP_WEBHOOK_BATCH_SIZE", 100, 1, 200);
 const failedLoginAttempts = new Map();
@@ -1042,6 +1050,13 @@ function getMessageText(message) {
     .find((value) => typeof value === "string" && value.length > 0) || "";
 }
 
+function getMessagesEndpoint(database, deviceId) {
+  const endpoint = `${database}/messages/${encodeURIComponent(deviceId)}.json`;
+  return numberMessagesLimitToLast > 0
+    ? `${endpoint}?orderBy=%22%24key%22&limitToLast=${numberMessagesLimitToLast}`
+    : endpoint;
+}
+
 function getMessageTimestamp(key, message) {
   for (const candidate of [message.timestamp, message.id, key]) {
     const numeric = typeof candidate === "number"
@@ -1283,7 +1298,11 @@ async function pollOneOrderForWebhook(order, services) {
   if (!configured) return;
   try {
     const messages = await fetchSharedDatabaseJson(
-      `${order.databaseUrl}/messages/${encodeURIComponent(order.deviceId)}.json`, 5000, numberMessagesCacheTtlMs
+      getMessagesEndpoint(order.databaseUrl, order.deviceId),
+      5000,
+      numberMessagesCacheTtlMs,
+      null,
+      1
     );
     const matches = findMatchingMessages(messages, order.createdAt, configured, Math.min(Date.now(), order.expiresAt));
     if (!matches.length) return;
@@ -3159,31 +3178,21 @@ async function findAvailableActiveNumber(
 
 function findMatchingMessages(messages, afterTimestamp, service, untilTimestamp = Infinity) {
   if (!messages || typeof messages !== "object" || Array.isArray(messages)) return [];
-  const entries = Object.entries(messages)
-    .filter(([key, message]) => message
-      && typeof message === "object"
-      && !Array.isArray(message)
-      && !/\bjoin[\s\W_]*telegram\b/i.test(getMessageText(message))
-      && (() => {
-        const timestamp = getMessageTimestamp(key, message);
-        return timestamp !== null && timestamp >= afterTimestamp && timestamp <= untilTimestamp;
-      })())
-    .sort(([leftKey, left], [rightKey, right]) => {
-      const leftTime = getMessageTimestamp(leftKey, left);
-      const rightTime = getMessageTimestamp(rightKey, right);
-      if (leftTime !== null && rightTime !== null) return rightTime - leftTime;
-      if (leftTime !== null) return -1;
-      if (rightTime !== null) return 1;
-      return String(rightKey).localeCompare(String(leftKey), undefined, { numeric: true });
-    });
   const matches = [];
-  for (const [key, message] of entries) {
+  for (const [key, message] of Object.entries(messages)) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) continue;
     const timestamp = getMessageTimestamp(key, message);
     const text = getMessageText(message);
+    if (timestamp === null || timestamp < afterTimestamp || timestamp > untilTimestamp
+      || /\bjoin[\s\W_]*telegram\b/i.test(text)) continue;
     const match = matchServiceMessage(service, text, message);
     if (match) matches.push({ key, timestamp, message, code: match.code });
   }
-  return matches.reverse();
+  matches.sort((left, right) => {
+    if (left.timestamp !== right.timestamp) return left.timestamp - right.timestamp;
+    return String(left.key).localeCompare(String(right.key), undefined, { numeric: true });
+  });
+  return matches;
 }
 
 function findOtpCodes(messages, afterTimestamp, service, untilTimestamp = Infinity) {
@@ -3239,11 +3248,11 @@ function getStoredOrderMessageText(order) {
   return getMessageText(entry?.message || {});
 }
 
-async function getStatusOkText(order) {
+async function getStatusOkText(order, configured = null) {
   let sendFullText = false;
   try {
-    const configured = await readConfiguredServices();
-    const service = configured.services.find((item) => item
+    const settings = configured || await readConfiguredServices();
+    const service = settings.services.find((item) => item
       && typeof item.name === "string"
       && normalizeServiceName(item.name).toLowerCase()
         === normalizeServiceName(order.service).toLowerCase());
@@ -3668,14 +3677,22 @@ async function handleLocalOtpRequest(requestUrl, response) {
     return;
   }
   if (action === "getStatus") {
+    // Service matching and Firebase message retrieval are independent. Start
+    // both together so a cold getStatus request pays the slower of the two,
+    // rather than their sum.
+    const configuredServicesPromise = readConfiguredServices();
     let messages;
     try {
       messages = await fetchSharedDatabaseJson(
-        `${reservation.databaseUrl}/messages/${encodeURIComponent(reservation.deviceId)}.json`,
+        getMessagesEndpoint(reservation.databaseUrl, reservation.deviceId),
         5000,
         numberMessagesCacheTtlMs
       );
     } catch (error) {
+      // The parallel service read may settle after the upstream failure path;
+      // consume it here so a transient config read cannot become an
+      // unhandled rejection.
+      void configuredServicesPromise.catch(() => {});
       const temporarilyUnavailable = isTemporaryUpstreamError(error);
       const alreadyCooling = (slowDatabases.get(reservation.databaseUrl)?.expiresAt || 0) > Date.now();
       if (error.code !== "RESPONSE_TOO_LARGE") {
@@ -3708,7 +3725,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
     }
     let configuredServices;
     try {
-      configuredServices = await readConfiguredServices();
+      configuredServices = await configuredServicesPromise;
     } catch (error) {
       console.error("Could not read configured services for an order:", error.message);
       sendJson(response, 500, { error: "Could not read the configured service for this order." });
@@ -3721,7 +3738,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
     if (!orderService) {
       sendText(response, 200, reservation.receivedOtp === null
         ? "STATUS_WAIT_CODE"
-        : await getStatusOkText(reservation));
+        : await getStatusOkText(reservation, configuredServices));
       return;
     }
     const matches = findMatchingMessages(
@@ -3731,7 +3748,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
       Math.min(Date.now(), reservation.expiresAt)
     );
     if (!matches.length && reservation.receivedOtp !== null) {
-      sendText(response, 200, await getStatusOkText(reservation));
+      sendText(response, 200, await getStatusOkText(reservation, configuredServices));
       return;
     }
     if (!matches.length) {
@@ -3753,7 +3770,7 @@ async function handleLocalOtpRequest(requestUrl, response) {
       void deliverPendingOtpWebhooks().catch((error) => {
         console.error("Could not queue OTP webhook delivery:", error.message);
       });
-      sendText(response, 200, await getStatusOkText(updatedOrder));
+      sendText(response, 200, await getStatusOkText(updatedOrder, configuredServices));
     } else {
       sendText(response, 200, "STATUS_CANCEL");
     }
