@@ -1723,7 +1723,7 @@ async function prefetchAllNumberMappings() {
       numberMappingRetryTimer = setTimeout(() => {
         numberMappingRetryTimer = null;
         void startNumberMappingPrefetch();
-      }, 1000);
+      }, Math.max(5000, numberMappingPrefetchIntervalMs));
       numberMappingRetryTimer.unref();
     }
   }
@@ -1760,7 +1760,7 @@ function noteInventoryFailure(database, error = null) {
   // permanently failed after one overloaded sweep.
   const attempts = isCapacityFailure ? 1 : Math.min(6, (previous?.attempts || 0) + 1);
   const cooldownMs = isCapacityFailure
-    ? 1000
+    ? Math.max(5000, numberMappingPrefetchIntervalMs)
     : Math.min(numberMappingFailureCooldownMs, 30000 * (2 ** (attempts - 1)));
   inventoryFailureBackoff.set(database, { attempts, retryAt: Date.now() + cooldownMs, status: error?.status || null });
   // HTTP 503 is a transient capacity signal, not evidence that this database
@@ -2354,7 +2354,10 @@ async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSign
         expiresAt: cached?.expiresAt > Date.now() ? cached.expiresAt : Date.now() + ttlMs
       };
     } catch (error) {
-      if (error?.code !== "RESPONSE_TOO_LARGE") throw error;
+      // A manually opened URL can work while a full-tree inventory read gets
+      // rate-limited under sweep load. Fall back to the much smaller shallow
+      // key index, then fetch only saved client records when possible.
+      if (error?.code !== "RESPONSE_TOO_LARGE" && Number(error?.status) !== 503) throw error;
     }
   }
   {

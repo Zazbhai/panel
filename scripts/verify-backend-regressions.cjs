@@ -864,6 +864,30 @@ function completedOrder() {
   }
   {
     const f = serverFixture();
+    const urls = [];
+    f.fetch = async (url) => {
+      urls.push(String(url));
+      if (String(url).endsWith("/clients.json")) {
+        return { ok: false, status: 503, headers: { get: () => null } };
+      }
+      if (String(url).endsWith("/clients.json?shallow=true")) {
+        return { ok: true, status: 200, json: async () => ({ "saved-device": true }) };
+      }
+      if (String(url).endsWith("/clients/saved-device.json")) {
+        return { ok: true, status: 200, json: async () => ({ mobNo: "919508223683" }) };
+      }
+      throw new Error("Unexpected Firebase URL: " + url);
+    };
+    const snapshot = await f.context.fetchActiveClientsSnapshot(
+      "https://fixture.firebaseio.com", 10000, 30000, null, 0,
+      { deviceIds: ["saved-device"] }
+    );
+    assert.equal(snapshot.clients["saved-device"]?.mobNo, "919508223683",
+      "A 503 on the full clients tree should fall back to saved client records via shallow index");
+    assert(urls.includes("https://fixture.firebaseio.com/clients.json?shallow=true"));
+  }
+  {
+    const f = serverFixture();
     f.setRotation({ databaseUrls: ["https://fixture.firebaseio.com"], serviceUsage: {}, orders: [completedOrder()] });
     const result = await f.request(`/stubs/handler_api.php?action=getStatus&id=${"a".repeat(24)}&api_key=${f.apiKey}`);
     assert.equal(result.body, "STATUS_OK:123456");
