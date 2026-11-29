@@ -1,7 +1,7 @@
 "use strict";
 const { parentPort, workerData } = require("node:worker_threads");
 const { RuntimeStore } = require("./runtime-store-core.cjs");
-const store = new RuntimeStore(workerData.filename);
+const store = new RuntimeStore(workerData.filename, workerData.options || {});
 parentPort.on("message", ({ id, method, args }) => {
   try {
     const value = store[method](...args);

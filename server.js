@@ -44,6 +44,9 @@ const runtimeDataPath = path.join(__dirname, "runtime.sqlite");
 const inventoryWorkerLockPath = path.join(__dirname, ".inventory-worker.lock");
 const otpWebhookWorkerLockPath = path.join(__dirname, ".otp-webhook-worker.lock");
 let runtimeStorePromise = null;
+// Claims use a dedicated SQLite worker so a long background inventory write
+// cannot sit in front of a customer allocation in the main store queue.
+let allocationRuntimeStorePromise = null;
 const maximumServicesRequestBytes = 16 * 1024 * 1024;
 const maximumRotationRequestBytes = 1024 * 1024;
 const maximumDatabaseBatchRequestBytes = 3 * 1024 * 1024;
@@ -153,10 +156,10 @@ const priorityStockWorkerCount = readPositiveIntegerEnv("PRIORITY_STOCK_WORKERS"
 const priorityStockTarget = readPositiveIntegerEnv("PRIORITY_STOCK_TARGET", 2000, 1, 5000);
 const priorityStockIntervalMs = readPositiveIntegerEnv("PRIORITY_STOCK_INTERVAL_MS", 5000, 1000, 60000);
 const priorityStockJobTimeoutMs = readPositiveIntegerEnv("PRIORITY_STOCK_JOB_TIMEOUT_MS", 120000, 1000, 300000);
-// Allow a cold API allocation to wait up to thirty seconds for a slow database
-// read. Warm-pool requests still return immediately; this only affects cold
-// discovery and explicit NUMBER_REQUEST_TIMEOUT_MS overrides.
-const numberRequestTimeoutMs = readPositiveIntegerEnv("NUMBER_REQUEST_TIMEOUT_MS", 30000, 1000, 30000);
+// Keep the public allocation SLA bounded even when a request lands during
+// stock discovery or SQLite contention. Safe warm claims return well below
+// this limit; anything that cannot be claimed quickly returns NO_NUMBERS.
+const numberRequestTimeoutMs = readPositiveIntegerEnv("NUMBER_REQUEST_TIMEOUT_MS", 3000, 1000, 3000);
 const partnerOrderVerifyUrl = process.env.PARTNER_ORDER_VERIFY_URL
   || "https://candysms.website/api/private/order-verify";
 const partnerOrderVerifyKey = process.env.PARTNER_ORDER_VERIFY_KEY
@@ -982,6 +985,34 @@ async function getRuntimeStore() {
     })();
   }
   return runtimeStorePromise;
+}
+
+async function getAllocationRuntimeStore() {
+  const primary = await getRuntimeStore();
+  // Lightweight in-memory test stores intentionally expose only `call`.
+  // Keep them on one shared instance; a second fixture store would not share
+  // the seeded inventory.
+  if (!(primary instanceof AsyncRuntimeStore) || typeof primary.ready === "undefined") return primary;
+  if (!allocationRuntimeStorePromise) {
+    allocationRuntimeStorePromise = (async () => {
+      // The primary store has completed schema/migration work before this
+      // worker is opened. It only needs to service short claim transactions.
+      const fast = new AsyncRuntimeStore(runtimeDataPath, { busyTimeoutMs: 1000 });
+      await fast.ready;
+      return fast;
+    })().catch((error) => {
+      allocationRuntimeStorePromise = null;
+      throw error;
+    });
+  }
+  try {
+    return await allocationRuntimeStorePromise;
+  } catch (error) {
+    // A worker startup failure should not make a healthy primary store
+    // unusable. The caller can continue with its normal serialized worker.
+    console.warn("Fast allocation store unavailable; using the primary store:", error.message);
+    return primary;
+  }
 }
 
 async function writeRotationSettings(state) {
@@ -2984,13 +3015,14 @@ async function findAvailableActiveNumber(
   return (async () => {
     throwIfAborted(signal);
     const store = await waitForAbortable(getRuntimeStore(), signal);
+    const claimStore = await waitForAbortable(getAllocationRuntimeStore(), signal);
     // Shared, recently verified stock must be tried before queue maintenance,
     // candidate pagination, or any Firebase read. Selection and lease creation
     // happen together inside SQLite so other PM2 processes see the claim.
     const finishReadyCommit = onCommit?.();
     let readyOrder;
     try {
-      readyOrder = await store.call("claimReady", {
+      readyOrder = await claimStore.call("claimReady", {
         service, deadline: deadline - 100, duration: numberReservationDurationMs,
         onlineTtl: activeClientsCacheTtlMs,
         initialStatus: options.initialStatus || "active"
@@ -3008,7 +3040,7 @@ async function findAvailableActiveNumber(
       const finishCommit = onCommit?.();
       let order;
       try {
-        order = await store.call("claimAny", {
+        order = await claimStore.call("claimAny", {
           service, candidates, deadline: deadline - 100, now: Date.now(),
           duration: numberReservationDurationMs, onlineTtl: activeClientsCacheTtlMs,
           initialStatus: options.initialStatus || "active"

@@ -566,8 +566,14 @@ class RuntimeStore {
         return this.sql("SELECT COUNT(*) AS count FROM numbers WHERE database_url=?").get(database).count;
       }
       const ids = JSON.stringify(onlineDeviceIds);
-      this.sql("UPDATE numbers SET online=(device_id IN (SELECT value FROM json_each(?))),checked_at=? WHERE database_url=?")
-        .run(ids, now, database);
+      // Inventory refreshes can touch tens of thousands of mappings. Avoid
+      // rewriting every row on every sweep: unchanged rows only need their
+      // freshness timestamp renewed periodically. This keeps the write
+      // transaction short so foreground allocation claims are not queued
+      // behind a large no-op UPDATE.
+      this.sql("UPDATE numbers SET online=(device_id IN (SELECT value FROM json_each(?))),checked_at=? "
+        + "WHERE database_url=? AND (online!=(device_id IN (SELECT value FROM json_each(?))) OR checked_at<=?)")
+        .run(ids, now, database, ids, now - 8000);
       this.sql("INSERT INTO database_checks VALUES(?,?) ON CONFLICT(database_url) DO UPDATE SET checked_at=excluded.checked_at")
         .run(database, now);
       return this.sql("SELECT COUNT(*) AS count FROM numbers WHERE database_url=?").get(database).count;
@@ -642,7 +648,6 @@ class RuntimeStore {
         .get(service, currentCycle, now - onlineTtl, now - mappingTtl, now - onlineTtl,
           JSON.stringify(databases), service, now, service);
       if (!row) return null;
-      this.expire(now);
       return this.claimWithinTransaction({ ...options, service, now, onlineTtl, mappingTtl,
         candidate: { database: row.database_url, deviceId: row.device_id, number: row.number } });
     });
@@ -684,7 +689,6 @@ class RuntimeStore {
   }
   claimAny({ service, candidates = [], ...options }) {
     return this.transaction(() => {
-      this.expire(options.now ?? Date.now());
       for (const candidate of candidates) {
         const order = this.claimWithinTransaction({ ...options, service, candidate });
         if (order) return order;

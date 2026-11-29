@@ -642,7 +642,7 @@ function configureService(f) {
       else signal.addEventListener("abort", abort, { once: true });
     });
     const response = await f.request(`/stubs/handler_api.php?action=getNumber&service=fixture&api_key=${f.apiKey}`);
-    assert.equal(timeoutValues[0], 30000, "The foreground waiting budget must use the configured thirty-second maximum");
+    assert.equal(timeoutValues[0], 3000, "The foreground allocation budget must stay within the three-second response target");
     assert.equal(response.status, 200);
     assert.equal(response.body, "NO_NUMBERS");
     await turn();

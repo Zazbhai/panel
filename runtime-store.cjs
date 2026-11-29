@@ -4,7 +4,7 @@ const { Worker } = require("node:worker_threads");
 
 // SQLite work (including migration and fsync) runs outside the HTTP event loop.
 class AsyncRuntimeStore {
-  constructor(filename) {
+  constructor(filename, options = {}) {
     this.pending = new Map();
     this.inflightReads = new Map();
     this.outboundQueue = [];
@@ -12,7 +12,9 @@ class AsyncRuntimeStore {
     this.workerBusy = false;
     this.sequence = 0;
     this.failure = null;
-    this.worker = new Worker(path.join(__dirname, "runtime-store-worker.cjs"), { workerData: { filename } });
+    this.worker = new Worker(path.join(__dirname, "runtime-store-worker.cjs"), {
+      workerData: { filename, options: { busyTimeoutMs: options.busyTimeoutMs } }
+    });
     this.ready = this.call("ping");
     this.worker.on("message", ({ id, value, error }) => {
       const request = this.pending.get(id);
