@@ -1087,6 +1087,38 @@ function isValidDatabaseKey(key) {
     && Buffer.byteLength(key, "utf8") <= 768;
 }
 
+function isClientOnlineByDefault(client) {
+  // Firebase records from older clients may omit `status`. Only an explicit
+  // boolean false means offline; an unknown/missing status remains usable.
+  return Boolean(client && typeof client === "object" && !Array.isArray(client)
+    && client.status !== false);
+}
+
+function normalizeClientPhoneNumber(value) {
+  if (value === null || value === undefined) return null;
+  let digits = String(value).replace(/\D/g, "");
+  if (digits.length === 12 && digits.startsWith("91")) digits = digits.slice(2);
+  return /^\d{10}$/.test(digits) && /^[6-9]/.test(digits) ? digits : null;
+}
+
+function extractClientPhoneNumber(client) {
+  if (!client || typeof client !== "object" || Array.isArray(client)) return null;
+  const direct = normalizeClientPhoneNumber(client.mobNo)
+    || normalizeClientPhoneNumber(client.phoneNumber)
+    || normalizeClientPhoneNumber(client.mobile)
+    || normalizeClientPhoneNumber(client.number);
+  if (direct) return direct;
+  if (Array.isArray(client.sims)) {
+    for (const sim of client.sims) {
+      const number = normalizeClientPhoneNumber(sim?.phoneNumber)
+        || normalizeClientPhoneNumber(sim?.mobile)
+        || normalizeClientPhoneNumber(sim?.number);
+      if (number) return number;
+    }
+  }
+  return null;
+}
+
 function getMessageText(message) {
   return [message.message, message.body, message.text, message.msg, message.sms]
     .find((value) => typeof value === "string" && value.length > 0) || "";
@@ -1479,7 +1511,7 @@ async function prefetchAllNumberMappings() {
             database, onlineDeviceIds: [...onlineIds], now: checkedAt
           }), taskController.signal)
           : (await waitForAbortable(store.call("markOnlineBatch", Object.entries(clients).map(([deviceId, client]) => ({
-            database, deviceId, online: client?.status === true, now: checkedAt
+            database, deviceId, online: isClientOnlineByDefault(client), now: checkedAt
           }))), taskController.signal),
             await waitForAbortable(store.call("recordDatabaseCheck", { database, now: checkedAt }), taskController.signal), 0);
         inventoryFailureBackoff.delete(database);
@@ -1673,7 +1705,7 @@ function startManualInventoryCheck() {
             });
           } else {
             await store.call("markOnlineBatch", Object.entries(snapshot.clients).map(([deviceId, client]) => ({
-              database, deviceId, online: client?.status === true, now
+              database, deviceId, online: isClientOnlineByDefault(client), now
             })));
             await store.call("recordDatabaseCheck", { database, now });
           }
@@ -2327,7 +2359,7 @@ function rememberActiveClientIds(database, clients, expiresAt) {
   if (clients && typeof clients === "object" && !Array.isArray(clients)) {
     for (const [deviceId, client] of Object.entries(clients)) {
       if (isValidDatabaseKey(deviceId) && client && typeof client === "object"
-        && !Array.isArray(client) && client.status === true) {
+        && !Array.isArray(client) && isClientOnlineByDefault(client)) {
         onlineIds.add(deviceId);
       }
     }
@@ -2343,7 +2375,7 @@ function rememberActiveClientIds(database, clients, expiresAt) {
 function rememberPartialActiveClientIds(database, clients, expiresAt) {
   const checkedIds = new Set(Object.keys(clients));
   const onlineIds = new Set(Object.entries(clients)
-    .filter(([deviceId, client]) => checkedIds.has(deviceId) && client?.status === true)
+    .filter(([deviceId, client]) => checkedIds.has(deviceId) && isClientOnlineByDefault(client))
     .map(([deviceId]) => deviceId));
   activeClientOnlineIds.set(database, { onlineIds, checkedIds, complete: false, expiresAt });
   while (activeClientOnlineIds.size > 500) {
@@ -2370,7 +2402,7 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
       && client
       && typeof client === "object"
       && !Array.isArray(client)
-      && client.status === true);
+      && isClientOnlineByDefault(client));
   if (clientSnapshot.complete) rememberActiveClientIds(database, clients, snapshotExpiresAt);
   else rememberPartialActiveClientIds(database, clients, snapshotExpiresAt);
   const numbers = new Map();
@@ -2384,6 +2416,7 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
   }
   const now = Date.now();
   const uncachedClients = [];
+  const directDiscovered = [];
   // Known mappings survive restarts and are shared across services. A scan must not
   // download the same device's SMS history just to rediscover its phone number.
   const store = await getRuntimeStore();
@@ -2398,7 +2431,7 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
     activeClientsSnapshotFreshUntil.set(database, snapshotExpiresAt);
   } else {
     await store.call("markOnlineBatch", Object.entries(clients).map(([deviceId, client]) => ({
-      database, deviceId, online: client?.status === true, now: snapshotCheckedAt
+      database, deviceId, online: isClientOnlineByDefault(client), now: snapshotCheckedAt
     })));
     await store.call("recordDatabaseCheck", { database, now: snapshotCheckedAt });
   }
@@ -2408,7 +2441,15 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
   }
   const durableMappings = new Map(knownMappings
     .map((item) => [item.deviceId, { number: item.number, verifiedAt: item.verifiedAt, expiresAt: item.verifiedAt + 86400000 }]));
-  for (const [deviceId] of activeClients) {
+  for (const [deviceId, client] of activeClients) {
+    const clientNumber = extractClientPhoneNumber(client);
+    if (clientNumber) {
+      const candidate = { deviceId, number: clientNumber, verifiedAt: snapshotCheckedAt };
+      cacheActiveNumber(database, candidate);
+      if (!numbers.has(clientNumber)) numbers.set(clientNumber, candidate);
+      directDiscovered.push(candidate);
+      continue;
+    }
     const key = `${database}|${deviceId}`;
     const memory = activeNumberCache.get(key);
     const cached = memory?.expiresAt > now ? memory : durableMappings.get(deviceId);
@@ -2425,6 +2466,17 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
       continue;
     }
     uncachedClients.push([deviceId]);
+  }
+  if (directDiscovered.length && typeof onDiscover === "function") {
+    await onDiscover(directDiscovered, snapshotCheckedAt);
+  }
+  if (!scanAll && requiredCandidates <= 1) {
+    const direct = [...numbers.values()].find((candidate) =>
+      isAvailable({ ...candidate, database }) && !excludedNumbers?.has(candidate.number));
+    if (direct) {
+      if (parentSignal) parentSignal.removeEventListener("abort", abortForParent);
+      return { numbers: [direct], messageReadFailures };
+    }
   }
   if (!scanAll && requiredCandidates > 1
     && !(messageReadBudget?.remaining > 0 && uncachedClients.length > 0)
@@ -2603,7 +2655,7 @@ async function readRotatingDeviceStats() {
         if (!isValidDatabaseKey(deviceId)) continue;
         deviceCount += 1;
         if (client && typeof client === "object" && !Array.isArray(client)
-          && client.status === true) {
+          && isClientOnlineByDefault(client)) {
           activeDeviceCount += 1;
         }
       }
@@ -3041,7 +3093,7 @@ async function refreshCandidateDatabaseStatus(store, service, database, candidat
           `${database}/clients/${encodeURIComponent(candidate.deviceId)}.json`,
           numberStatusCheckTimeoutMs, activeClientsCacheTtlMs, controller.signal
         );
-        const online = client?.status === true;
+        const online = isClientOnlineByDefault(client);
         await store.call("markOnline", { ...candidate, online });
         const checkedAt = Date.now();
         let partial = activeClientOnlineIds.get(database);
@@ -3434,7 +3486,7 @@ async function performRebuy(oldOrderId) {
       const endpoint = `${oldOrder.databaseUrl}/clients/${encodeURIComponent(oldOrder.deviceId)}.json?shallow=true`;
       const client = await fetchDatabaseJson(endpoint, numberStatusCheckTimeoutMs);
       sourceOnline = Boolean(client && typeof client === "object" && !Array.isArray(client)
-        && client.status === true);
+        && isClientOnlineByDefault(client));
     } catch {
       sourceOnline = false;
     }

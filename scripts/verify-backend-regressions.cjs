@@ -809,24 +809,28 @@ function completedOrder() {
         ok: true, status: 200, json: async () => ({ "device-1": true })
       };
       if (String(url).endsWith("/clients/device-1.json")) return {
-        ok: true, status: 200, json: async () => ({ status: true })
+        ok: true, status: 200, json: async () => ({ sims: [{ phoneNumber: "919508223683" }] })
       };
       if (String(url).endsWith("/messages/device-1.json")) return {
-        ok: true, status: 200, json: async () => ({
-          sms: { message: "Jio number 9000000123", timestamp: Date.now() }
-        })
+        ok: false, status: 500, json: async () => ({})
       };
       throw new Error("Unexpected database file request: " + url);
     };
     const result = await f.context.readActiveNumbers("https://fixture.firebaseio.com");
-    assert.equal(result.numbers[0]?.number, "9000000123",
-      "A large clients.json database should still yield its device's number");
+    assert.equal(result.numbers[0]?.number, "9508223683",
+      "A large clients.json database should use the SIM phoneNumber from the client record");
     assert(urls.includes("https://fixture.firebaseio.com/clients.json?shallow=true"),
       "Large clients lists should fall back to Firebase's shallow key index");
-    assert(urls.includes("https://fixture.firebaseio.com/messages/device-1.json"),
-      "SMS discovery should read only the matching device's messages file");
+    assert(!urls.includes("https://fixture.firebaseio.com/messages/device-1.json"),
+      "A client phone number should avoid an unnecessary messages read");
     assert(!urls.some((url) => /\/messages\.json(?:\?|$)/.test(url)),
       "Allocation must never download the whole messages tree");
+    assert.equal(f.context.extractClientPhoneNumber({ mobNo: "919508223683" }), "9508223683",
+      "The client mobNo field should be normalized to a 10-digit mobile number");
+    assert.equal(f.context.isClientOnlineByDefault({}), true,
+      "A valid client with unknown status should default to online");
+    assert.equal(f.context.isClientOnlineByDefault({ status: false }), false,
+      "An explicitly offline client must remain offline");
   }
   {
     const f = serverFixture();
