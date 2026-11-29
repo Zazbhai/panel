@@ -222,6 +222,12 @@ const state = { initialized: true, databaseUrls: [database], orders: [], service
     snapshotStore.markDatabaseOnline({
       database, onlineDeviceIds: ["snapshot-online"], now: snapshotCheckedAt
     });
+    snapshotStore.saveInventoryProgress({ progress: {
+      status: "running", total: 10, completed: 4, failed: 2, mappings: 50,
+      discoveryTotal: 10, discoveryCompleted: 3, updatedAt: snapshotCheckedAt
+    } });
+    assert.equal(snapshotStore.stockSnapshot().inventoryProgress.prefetch.completed, 4,
+      "Inventory progress must be shared through SQLite with other server processes");
     assert.deepEqual(snapshotStore.sql("SELECT device_id,online,checked_at FROM numbers WHERE number LIKE '955555555%' ORDER BY device_id")
       .all().map((row) => [row.device_id, row.online, row.checked_at]), [
       ["snapshot-offline", 0, snapshotCheckedAt], ["snapshot-online", 1, snapshotCheckedAt]

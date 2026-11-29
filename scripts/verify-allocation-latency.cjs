@@ -209,6 +209,21 @@ function configureService(f) {
   }
   {
     const f = serverFixture();
+    await f.context.getRuntimeStore();
+    const databases = Array.from({ length: 3 }, (_, index) => `https://progress-${index}.firebaseio.com`);
+    f.runtime.setMetadata({ initialized: true, databaseUrls: databases });
+    f.runtime.saveInventoryProgress({ progress: {
+      status: "running", total: 3, completed: 2, failed: 1, mappings: 17,
+      discoveryTotal: 3, discoveryCompleted: 1, updatedAt: Date.now()
+    } });
+    const stocks = await f.context.refreshStockSummarySnapshot();
+    assert.equal(stocks.mappingPrefetch.completed, 2,
+      "A non-leader server process should report shared in-progress checks");
+    assert.equal(stocks.mappingPrefetch.failed, 1,
+      "A non-leader server process should include failures before any successful checks are saved");
+  }
+  {
+    const f = serverFixture();
     const names = Array.from({ length: 10 }, (_, index) => "service-" + index);
     f.context.readConfiguredServices = async () => ({ services: names.map((name) => ({
       name, enabled: true, template: "code [OTP]"

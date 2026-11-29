@@ -236,10 +236,31 @@ let priorityStockState = { status: "idle", checkedAt: null, services: [] };
 let numberMappingPrefetchWatchdogTimer = null;
 let inventoryWorkerLockHandle = null;
 let otpWebhookWorkerLockHandle = null;
+let numberMappingProgressPublishPromise = null;
+let numberMappingProgressPublishAt = 0;
+let numberMappingProgressPublishPending = false;
 let numberMappingPrefetchState = {
   status: "idle", total: 0, completed: 0, failed: 0, mappings: 0,
   discoveryTotal: 0, discoveryCompleted: 0, startedAt: null, completedAt: null
 };
+
+function publishNumberMappingProgress(force = false) {
+  const now = Date.now();
+  if (!force && now - numberMappingProgressPublishAt < 1000) return;
+  numberMappingProgressPublishAt = now;
+  numberMappingProgressPublishPending = true;
+  if (numberMappingProgressPublishPromise) return numberMappingProgressPublishPromise;
+  numberMappingProgressPublishPromise = getRuntimeStore()
+    .then(async (store) => {
+      while (numberMappingProgressPublishPending) {
+        numberMappingProgressPublishPending = false;
+        const progress = { ...numberMappingPrefetchState, updatedAt: Date.now(), processId: process.pid };
+        await store.call("saveInventoryProgress", { progress });
+      }
+    })
+    .catch((error) => console.warn("Could not publish inventory progress:", error.code || error.message))
+    .finally(() => { numberMappingProgressPublishPromise = null; });
+}
 let configuredServicesCache = null;
 let configuredServicesReadPromise = null;
 const compressedStaticAssets = new Map();
@@ -1474,6 +1495,7 @@ async function prefetchAllNumberMappings() {
     discoveryTotal: databases.length, discoveryCompleted: 0,
     startedAt: Date.now(), completedAt: databases.length ? null : Date.now()
   };
+  await publishNumberMappingProgress(true);
   if (!databases.length) return;
   const freshUntil = Date.now() - activeClientsCacheTtlMs;
   const checkedAtByDatabase = new Map(checkTimes.map((item) => [item.database, item.checkedAt]));
@@ -1506,6 +1528,7 @@ async function prefetchAllNumberMappings() {
       || (inventoryFailureBackoff.get(database)?.retryAt || 0) > Date.now()) {
       numberMappingPrefetchState.discoveryCompleted += 1;
       numberMappingPrefetchLastProgressAt = Date.now();
+      publishNumberMappingProgress();
       return;
     }
     const taskController = new AbortController();
@@ -1628,6 +1651,7 @@ async function prefetchAllNumberMappings() {
         numberMappingPrefetchState.completed += 1;
         if (failed) numberMappingPrefetchState.failed += 1;
         numberMappingPrefetchLastProgressAt = Date.now();
+        publishNumberMappingProgress();
       }
     }
   };
@@ -1642,6 +1666,7 @@ async function prefetchAllNumberMappings() {
   );
   numberMappingPrefetchState.status = numberMappingPrefetchState.failed || discoveryFailures ? "partial" : "complete";
   numberMappingPrefetchState.completedAt = Date.now();
+  await publishNumberMappingProgress(true);
 }
 
 function startNumberMappingPrefetch() {
@@ -1649,7 +1674,7 @@ function startNumberMappingPrefetch() {
   numberMappingPrefetchRunId += 1;
   const runId = numberMappingPrefetchRunId;
   numberMappingPrefetchPromise = prefetchAllNumberMappings()
-    .catch((error) => {
+    .catch(async (error) => {
       if (error?.code === "ALLOCATION_TIMEOUT" || error?.name === "AbortError") {
         console.warn(`Inventory prefetch run ${runId} was interrupted; it will restart automatically.`);
       } else {
@@ -1658,6 +1683,7 @@ function startNumberMappingPrefetch() {
       numberMappingPrefetchState.status = "failed";
       numberMappingPrefetchState.failed = Math.max(1, numberMappingPrefetchState.failed);
       numberMappingPrefetchState.completedAt = Date.now();
+      await publishNumberMappingProgress(true);
     })
     .finally(() => {
       numberMappingPrefetchAbortController = null;
@@ -4360,9 +4386,14 @@ function refreshStockSummarySnapshot() {
       mappingPrefetch.total = value.databaseCount;
       mappingPrefetch.mappings = progress?.mappings || 0;
       // On another PM2 process the local prefetch state may be idle. Report
-      // durable progress there without mixing previous passes into a live run.
+      // the shared progress row there, including failures that have not yet
+      // produced durable database_checks records.
       if (mappingPrefetch.status === "idle") {
-        mappingPrefetch.completed = progress?.checkedDatabases || 0;
+        if (progress?.prefetch) Object.assign(mappingPrefetch, progress.prefetch);
+        else mappingPrefetch.completed = progress?.checkedDatabases || 0;
+        mappingPrefetch.total = value.databaseCount;
+        mappingPrefetch.discoveryTotal = value.databaseCount;
+        mappingPrefetch.mappings = progress?.mappings || 0;
       }
       const { inventoryProgress, ...summary } = value;
       stockSummaryCache = { value: { ...summary, mappingPrefetch }, expiresAt: Date.now() + 3000 };

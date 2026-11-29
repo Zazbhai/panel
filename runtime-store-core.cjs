@@ -521,12 +521,17 @@ class RuntimeStore {
       .run(database, now);
   }
   inventoryProgress({ databases = [] } = {}) {
-    if (!databases.length) return { checkedDatabases: 0, mappings: 0 };
-    const checkedDatabases = this.sql("SELECT COUNT(*) AS count FROM database_checks WHERE database_url IN (SELECT value FROM json_each(?))")
-      .get(JSON.stringify(databases)).count;
-    const mappings = this.sql("SELECT COUNT(*) AS count FROM numbers WHERE database_url IN (SELECT value FROM json_each(?))")
-      .get(JSON.stringify(databases)).count;
-    return { checkedDatabases, mappings };
+    const checkedDatabases = databases.length
+      ? this.sql("SELECT COUNT(*) AS count FROM database_checks WHERE database_url IN (SELECT value FROM json_each(?))")
+        .get(JSON.stringify(databases)).count
+      : 0;
+    const mappings = databases.length
+      ? this.sql("SELECT COUNT(*) AS count FROM numbers WHERE database_url IN (SELECT value FROM json_each(?))")
+        .get(JSON.stringify(databases)).count
+      : 0;
+    const prefetch = this.sql("SELECT value FROM meta WHERE key='inventory_progress'").get();
+    return { checkedDatabases, mappings,
+      prefetch: prefetch ? JSON.parse(prefetch.value) : null };
   }
   databasesWithMappings({ databases = [] } = {}) {
     if (!databases.length) return [];
@@ -630,6 +635,10 @@ class RuntimeStore {
   savePriorityStockState(state) {
     this.sql("INSERT INTO meta VALUES('priority_stock',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
       .run(JSON.stringify(state));
+  }
+  saveInventoryProgress({ progress }) {
+    this.sql("INSERT INTO meta VALUES('inventory_progress',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .run(JSON.stringify(progress));
   }
   claimReady({ service, now = Date.now(), onlineTtl = 10000, mappingTtl = 86400000, ...options }) {
     return this.transaction(() => {
