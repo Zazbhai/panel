@@ -22,7 +22,6 @@ class RuntimeStore {
       + "CREATE INDEX IF NOT EXISTS orders_demand ON orders(created_at DESC,service);"
       + "CREATE TABLE IF NOT EXISTS otps(order_id TEXT NOT NULL REFERENCES orders(id),key TEXT NOT NULL,code TEXT NOT NULL,received_at INTEGER NOT NULL,message_key TEXT,PRIMARY KEY(order_id,key));"
       + "CREATE TABLE IF NOT EXISTS otp_webhook_outbox(order_id TEXT NOT NULL REFERENCES orders(id),otp_key TEXT NOT NULL,otp TEXT NOT NULL,received_at INTEGER NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER NOT NULL DEFAULT 0,claimed_until INTEGER NOT NULL DEFAULT 0,sent_at INTEGER,failure_code TEXT,failed_at INTEGER,full_text TEXT,PRIMARY KEY(order_id,otp_key));"
-      + "CREATE INDEX IF NOT EXISTS otp_webhook_outbox_pending ON otp_webhook_outbox(received_at) WHERE sent_at IS NULL AND failed_at IS NULL;"
       + "CREATE INDEX IF NOT EXISTS otps_recent ON otps(received_at DESC);"
       + "CREATE TABLE IF NOT EXISTS messages(order_id TEXT NOT NULL REFERENCES orders(id),key TEXT NOT NULL,timestamp INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(order_id,key));"
       + "CREATE TABLE IF NOT EXISTS service_locks(service TEXT NOT NULL,number TEXT NOT NULL,locked_at INTEGER NOT NULL,PRIMARY KEY(service,number));"
@@ -48,6 +47,9 @@ class RuntimeStore {
     if (!webhookColumns.includes("failure_code")) this.db.exec("ALTER TABLE otp_webhook_outbox ADD COLUMN failure_code TEXT;");
     if (!webhookColumns.includes("failed_at")) this.db.exec("ALTER TABLE otp_webhook_outbox ADD COLUMN failed_at INTEGER;");
     if (!webhookColumns.includes("full_text")) this.db.exec("ALTER TABLE otp_webhook_outbox ADD COLUMN full_text TEXT;");
+    // Create this partial index only after legacy outbox columns have been
+    // migrated; older runtime.sqlite files do not have failed_at yet.
+    this.db.exec("CREATE INDEX IF NOT EXISTS otp_webhook_outbox_pending ON otp_webhook_outbox(received_at) WHERE sent_at IS NULL AND failed_at IS NULL;");
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS orders_external_id ON orders(external_order_id) WHERE external_order_id IS NOT NULL;");
     this.db.exec("CREATE INDEX IF NOT EXISTS numbers_ready_claim ON numbers(checked_at DESC,number) WHERE online=1;");
     const now = Date.now();
