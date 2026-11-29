@@ -797,6 +797,39 @@ function completedOrder() {
   }
   {
     const f = serverFixture();
+    const urls = [];
+    f.fetch = async (url) => {
+      urls.push(String(url));
+      if (String(url).endsWith("/clients.json")) return {
+        ok: true, status: 200,
+        headers: { get: (name) => name === "content-length" ? String(5 * 1024 * 1024) : null },
+        body: { getReader() { throw new Error("Oversized full clients list must not be read"); } }
+      };
+      if (String(url).endsWith("/clients.json?shallow=true")) return {
+        ok: true, status: 200, json: async () => ({ "device-1": true })
+      };
+      if (String(url).endsWith("/clients/device-1.json")) return {
+        ok: true, status: 200, json: async () => ({ status: true })
+      };
+      if (String(url).endsWith("/messages/device-1.json")) return {
+        ok: true, status: 200, json: async () => ({
+          sms: { message: "Jio number 9000000123", timestamp: Date.now() }
+        })
+      };
+      throw new Error("Unexpected database file request: " + url);
+    };
+    const result = await f.context.readActiveNumbers("https://fixture.firebaseio.com");
+    assert.equal(result.numbers[0]?.number, "9000000123",
+      "A large clients.json database should still yield its device's number");
+    assert(urls.includes("https://fixture.firebaseio.com/clients.json?shallow=true"),
+      "Large clients lists should fall back to Firebase's shallow key index");
+    assert(urls.includes("https://fixture.firebaseio.com/messages/device-1.json"),
+      "SMS discovery should read only the matching device's messages file");
+    assert(!urls.some((url) => /\/messages\.json(?:\?|$)/.test(url)),
+      "Allocation must never download the whole messages tree");
+  }
+  {
+    const f = serverFixture();
     f.setRotation({ databaseUrls: ["https://fixture.firebaseio.com"], serviceUsage: {}, orders: [completedOrder()] });
     const result = await f.request(`/stubs/handler_api.php?action=getStatus&id=${"a".repeat(24)}&api_key=${f.apiKey}`);
     assert.equal(result.body, "STATUS_OK:123456");

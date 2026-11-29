@@ -1463,21 +1463,24 @@ async function prefetchAllNumberMappings() {
         const clientsEndpoint = `${database}/clients.json`;
         deleteSharedDatabaseCacheEntry(clientsEndpoint);
         sharedDatabaseJsonErrors.delete(clientsEndpoint);
-        const clients = await fetchSharedDatabaseJson(
-          clientsEndpoint, numberStatusCheckTimeoutMs, numberMappingPrefetchIntervalMs,
+        const snapshot = await fetchActiveClientsSnapshot(
+          database, numberStatusCheckTimeoutMs, numberMappingPrefetchIntervalMs,
           taskController.signal, 1
         );
+        const clients = snapshot.clients;
         throwIfAborted(runController.signal);
-        if (!clients || typeof clients !== "object" || Array.isArray(clients)) {
-          throw new Error("Firebase returned an invalid clients list.");
-        }
-        const cached = sharedDatabaseJsonCache.get(`${database}/clients.json`);
         const checkedAt = Date.now();
-        const expiresAt = cached?.expiresAt > checkedAt ? cached.expiresAt : checkedAt + activeClientsCacheTtlMs;
-        const onlineIds = rememberActiveClientIds(database, clients, expiresAt);
-        const mappingCount = await waitForAbortable(store.call("refreshDatabaseInventory", {
-          database, onlineDeviceIds: [...onlineIds], now: checkedAt
-        }), taskController.signal);
+        const onlineIds = snapshot.complete
+          ? rememberActiveClientIds(database, clients, snapshot.expiresAt)
+          : rememberPartialActiveClientIds(database, clients, snapshot.expiresAt);
+        const mappingCount = snapshot.complete
+          ? await waitForAbortable(store.call("refreshDatabaseInventory", {
+            database, onlineDeviceIds: [...onlineIds], now: checkedAt
+          }), taskController.signal)
+          : (await waitForAbortable(store.call("markOnlineBatch", Object.entries(clients).map(([deviceId, client]) => ({
+            database, deviceId, online: client?.status === true, now: checkedAt
+          }))), taskController.signal),
+            await waitForAbortable(store.call("recordDatabaseCheck", { database, now: checkedAt }), taskController.signal), 0);
         inventoryFailureBackoff.delete(database);
         refreshedMappingCount += mappingCount;
       } catch (error) {
@@ -1656,17 +1659,23 @@ function startManualInventoryCheck() {
         deleteSharedDatabaseCacheEntry(endpoint);
         sharedDatabaseJsonErrors.delete(endpoint);
         try {
-          const clients = await fetchSharedDatabaseJson(
-            endpoint, numberStatusCheckTimeoutMs, activeClientsCacheTtlMs, null, 1
+          const snapshot = await fetchActiveClientsSnapshot(
+            database, numberStatusCheckTimeoutMs, activeClientsCacheTtlMs, null, 1
           );
-          if (!clients || typeof clients !== "object" || Array.isArray(clients)) {
-            throw new Error("Firebase returned an invalid clients list.");
-          }
           const now = Date.now();
-          const onlineIds = rememberActiveClientIds(database, clients, now + activeClientsCacheTtlMs);
-          await store.call("refreshDatabaseInventory", {
-            database, onlineDeviceIds: [...onlineIds], now
-          });
+          const onlineIds = snapshot.complete
+            ? rememberActiveClientIds(database, snapshot.clients, snapshot.expiresAt)
+            : rememberPartialActiveClientIds(database, snapshot.clients, snapshot.expiresAt);
+          if (snapshot.complete) {
+            await store.call("refreshDatabaseInventory", {
+              database, onlineDeviceIds: [...onlineIds], now
+            });
+          } else {
+            await store.call("markOnlineBatch", Object.entries(snapshot.clients).map(([deviceId, client]) => ({
+              database, deviceId, online: client?.status === true, now
+            })));
+            await store.call("recordDatabaseCheck", { database, now });
+          }
         } catch (error) {
           const reason = inventoryCheckFailureReason(error);
           manualInventoryCheckState.failures.push({ database, reason, checkedAt: Date.now() });
@@ -2133,6 +2142,58 @@ function deleteSharedDatabaseCacheEntry(key) {
   sharedDatabaseJsonCache.delete(key);
 }
 
+// Large databases can exceed the response limit when clients.json is read in
+// full. Firebase's shallow form gives us only the client IDs, after which the
+// bounded per-client reads below avoid downloading unrelated records.
+async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSignal = null, priority = 0) {
+  const endpoint = `${database}/clients.json`;
+  try {
+    const clients = await fetchSharedDatabaseJson(endpoint, timeoutMs, ttlMs, parentSignal, priority);
+    if (!clients || typeof clients !== "object" || Array.isArray(clients)) {
+      throw new Error("Firebase returned an invalid clients list.");
+    }
+    const cached = sharedDatabaseJsonCache.get(endpoint);
+    return {
+      clients,
+      complete: true,
+      expiresAt: cached?.expiresAt > Date.now() ? cached.expiresAt : Date.now() + ttlMs
+    };
+  } catch (error) {
+    if (error?.code !== "RESPONSE_TOO_LARGE") throw error;
+    const shallow = await fetchSharedDatabaseJson(
+      `${endpoint}?shallow=true`, timeoutMs, ttlMs, parentSignal, priority
+    );
+    if (!shallow || typeof shallow !== "object" || Array.isArray(shallow)) {
+      throw new Error("Firebase returned an invalid shallow clients list.");
+    }
+    const ids = Object.keys(shallow).filter(isValidDatabaseKey);
+    const clients = {};
+    let next = 0;
+    let firstError = null;
+    const readClient = async () => {
+      while (next < ids.length) {
+        throwIfAborted(parentSignal);
+        const deviceId = ids[next++];
+        try {
+          const client = await fetchSharedDatabaseJson(
+            `${database}/clients/${encodeURIComponent(deviceId)}.json`,
+            timeoutMs, ttlMs, parentSignal, priority
+          );
+          if (client && typeof client === "object" && !Array.isArray(client)) {
+            clients[deviceId] = client;
+          }
+        } catch (clientError) {
+          firstError ||= clientError;
+        }
+      }
+    };
+    await Promise.all(Array.from(
+      { length: Math.min(numberMappingDeviceConcurrency, ids.length) }, readClient
+    ));
+    return { clients, complete: !firstError, expiresAt: Date.now() + ttlMs };
+  }
+}
+
 function pruneSharedDatabaseJsonCache(now = Date.now()) {
   for (const [key, entry] of sharedDatabaseJsonCache) {
     if (entry.expiresAt <= now) deleteSharedDatabaseCacheEntry(key);
@@ -2278,20 +2339,26 @@ function rememberActiveClientIds(database, clients, expiresAt) {
   return onlineIds;
 }
 
+function rememberPartialActiveClientIds(database, clients, expiresAt) {
+  const checkedIds = new Set(Object.keys(clients));
+  const onlineIds = new Set(Object.entries(clients)
+    .filter(([deviceId, client]) => checkedIds.has(deviceId) && client?.status === true)
+    .map(([deviceId]) => deviceId));
+  activeClientOnlineIds.set(database, { onlineIds, checkedIds, complete: false, expiresAt });
+  while (activeClientOnlineIds.size > 500) {
+    activeClientOnlineIds.delete(activeClientOnlineIds.keys().next().value);
+  }
+  return onlineIds;
+}
+
 async function readActiveNumbers(database, isAvailable = () => true, parentSignal = null, requiredCandidates = 1, excludedNumbers = null, scanAll = false, onDiscover = null, readPriority = scanAll ? 1 : 0, preserveEmptySnapshot = false, messageReadBudget = null) {
   const databaseTimeoutMs = readPriority > 0 ? numberBackgroundDatabaseTimeoutMs : numberFetchTimeoutMs;
-  const clients = await fetchSharedDatabaseJson(
-    `${database}/clients.json`,
-    databaseTimeoutMs,
-    activeClientsCacheTtlMs,
-    parentSignal,
-    readPriority
+  const clientSnapshot = await fetchActiveClientsSnapshot(
+    database, databaseTimeoutMs, activeClientsCacheTtlMs, parentSignal, readPriority
   );
+  const clients = clientSnapshot.clients;
   const snapshotCheckedAt = Date.now();
-  const cachedClients = sharedDatabaseJsonCache.get(`${database}/clients.json`);
-  const snapshotExpiresAt = cachedClients?.expiresAt > Date.now()
-    ? cachedClients.expiresAt
-    : Date.now() + activeClientsCacheTtlMs;
+  const snapshotExpiresAt = clientSnapshot.expiresAt;
   throwIfAborted(parentSignal);
   if (parentSignal?.aborted) return { numbers: [], messageReadFailures: 0 };
   if (!clients || typeof clients !== "object" || Array.isArray(clients)) {
@@ -2303,7 +2370,8 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
       && typeof client === "object"
       && !Array.isArray(client)
       && client.status === true);
-  rememberActiveClientIds(database, clients, snapshotExpiresAt);
+  if (clientSnapshot.complete) rememberActiveClientIds(database, clients, snapshotExpiresAt);
+  else rememberPartialActiveClientIds(database, clients, snapshotExpiresAt);
   const numbers = new Map();
   let messageReadFailures = 0;
   let upstreamError = null;
@@ -2322,10 +2390,17 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
   // Record the successful clients snapshot even for a previously unmapped
   // database, so mappings discovered below immediately qualify for ready stock.
   const activeIds = new Set(activeClients.map(([id]) => id));
-  await store.call("markDatabaseOnline", {
-    database, onlineDeviceIds: [...activeIds], now: snapshotCheckedAt, preserveOnEmpty: preserveEmptySnapshot
-  });
-  activeClientsSnapshotFreshUntil.set(database, snapshotExpiresAt);
+  if (clientSnapshot.complete) {
+    await store.call("markDatabaseOnline", {
+      database, onlineDeviceIds: [...activeIds], now: snapshotCheckedAt, preserveOnEmpty: preserveEmptySnapshot
+    });
+    activeClientsSnapshotFreshUntil.set(database, snapshotExpiresAt);
+  } else {
+    await store.call("markOnlineBatch", Object.entries(clients).map(([deviceId, client]) => ({
+      database, deviceId, online: client?.status === true, now: snapshotCheckedAt
+    })));
+    await store.call("recordDatabaseCheck", { database, now: snapshotCheckedAt });
+  }
   if (activeClients.length === 0) {
     if (parentSignal) parentSignal.removeEventListener("abort", abortForParent);
     return { numbers: [], messageReadFailures: 0 };
@@ -2371,7 +2446,7 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
           candidate = {
             deviceId,
             number: getLatestCarrierNumber(await fetchSharedDatabaseJson(
-              `${database}/messages/${encodeURIComponent(deviceId)}.json`,
+              getMessagesEndpoint(database, deviceId),
               databaseTimeoutMs, numberMessagesCacheTtlMs, batchController.signal, readPriority
             ))
           };
@@ -2413,7 +2488,7 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
     const reads = batch.map(async ([deviceId]) => ({
       deviceId,
       number: getLatestCarrierNumber(await fetchSharedDatabaseJson(
-        database + "/messages/" + encodeURIComponent(deviceId) + ".json",
+      getMessagesEndpoint(database, deviceId),
         databaseTimeoutMs,
         numberMessagesCacheTtlMs,
         batchController.signal,
