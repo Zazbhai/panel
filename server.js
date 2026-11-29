@@ -99,9 +99,9 @@ const foregroundDatabaseReadReserve = Math.min(maximumConcurrentDatabaseReads - 
 ));
 const backgroundDatabaseReadLimit = Math.max(1, maximumConcurrentDatabaseReads - foregroundDatabaseReadReserve);
 const numberStatusCheckConcurrency = Math.min(maximumConcurrentDatabaseReads,
-  readPositiveIntegerEnv("NUMBER_STATUS_CHECK_CONCURRENCY", 8, 1, 16));
+  readPositiveIntegerEnv("NUMBER_STATUS_CHECK_CONCURRENCY", 16, 1, 16));
 const numberStatusCheckDeviceConcurrency = readPositiveIntegerEnv(
-  "NUMBER_STATUS_CHECK_DEVICE_CONCURRENCY", 8, 1, 16
+  "NUMBER_STATUS_CHECK_DEVICE_CONCURRENCY", 16, 1, 16
 );
 const numberMappingPrefetchRatePerMinute = readPositiveIntegerEnv(
   "NUMBER_MAPPING_PREFETCH_RATE_PER_MINUTE", 1000, 60, 10000
@@ -250,6 +250,7 @@ const priorityStockServices = new Set();
 const noNumberLogAt = new Map();
 let priorityStockState = { status: "idle", checkedAt: null, services: [] };
 let numberMappingPrefetchWatchdogTimer = null;
+let numberMappingRetryTimer = null;
 let inventoryWorkerLockHandle = null;
 let otpWebhookWorkerLockHandle = null;
 let numberMappingProgressPublishPromise = null;
@@ -1585,6 +1586,10 @@ async function prefetchAllNumberMappings() {
       ), taskController.signal);
       if (discovery.messageReadFailures > 0) {
         discoveryFailures += 1;
+        if (Number(discovery.upstreamError?.status) === 503) {
+          unavailable503Databases.add(database);
+          noteInventoryFailure(database, discovery.upstreamError);
+        }
         if (!failedDatabases.has(database)) {
           failedDatabases.add(database);
           numberMappingPrefetchState.failed += 1;
@@ -1693,7 +1698,9 @@ async function prefetchAllNumberMappings() {
   numberMappingPrefetchState.mappings = Math.max(
     progress.mappings || 0, refreshedMappingCount, numberMappingPrefetchState.mappings || 0
   );
-  numberMappingPrefetchState.status = numberMappingPrefetchState.failed || discoveryFailures ? "partial" : "complete";
+  numberMappingPrefetchState.status = unavailable503Databases.size
+    ? "retrying"
+    : numberMappingPrefetchState.failed || discoveryFailures ? "partial" : "complete";
   numberMappingPrefetchState.completedAt = Date.now();
   await publishNumberMappingProgress(true);
   if (unavailable503Databases.size) {
@@ -1709,6 +1716,16 @@ async function prefetchAllNumberMappings() {
         await saveRotationMetadata(state);
       }
     });
+    // Capacity responses are transient. Do not wait for the normal sweep
+    // interval after a pass that encountered them; immediately start another
+    // bounded pass so these databases keep retrying while Firebase recovers.
+    if (!numberMappingRetryTimer) {
+      numberMappingRetryTimer = setTimeout(() => {
+        numberMappingRetryTimer = null;
+        void startNumberMappingPrefetch();
+      }, 1000);
+      numberMappingRetryTimer.unref();
+    }
   }
 }
 
@@ -1736,10 +1753,16 @@ function startNumberMappingPrefetch() {
 }
 
 function noteInventoryFailure(database, error = null) {
+  const isCapacityFailure = Number(error?.status) === 503;
   const previous = inventoryFailureBackoff.get(database);
-  const attempts = Math.min(6, (previous?.attempts || 0) + 1);
-  const cooldownMs = Math.min(numberMappingFailureCooldownMs, 30000 * (2 ** (attempts - 1)));
-  inventoryFailureBackoff.set(database, { attempts, retryAt: Date.now() + cooldownMs });
+  // 503 is a capacity signal. Keep retrying it on the next pass instead of
+  // applying exponential backoff, which made thousands of databases appear
+  // permanently failed after one overloaded sweep.
+  const attempts = isCapacityFailure ? 1 : Math.min(6, (previous?.attempts || 0) + 1);
+  const cooldownMs = isCapacityFailure
+    ? 1000
+    : Math.min(numberMappingFailureCooldownMs, 30000 * (2 ** (attempts - 1)));
+  inventoryFailureBackoff.set(database, { attempts, retryAt: Date.now() + cooldownMs, status: error?.status || null });
   // HTTP 503 is a transient capacity signal, not evidence that this database
   // is permanently broken. Keep it deferred at the bottom and retry after the
   // cooldown instead of removing a large batch during a shared outage.

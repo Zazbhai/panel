@@ -33,6 +33,15 @@ function configureService(f) {
 (async () => {
   {
     const f = serverFixture();
+    const database = "https://retry-503.firebaseio.com";
+    f.context.noteInventoryFailure(database, { status: 503 });
+    const retry = vm.runInContext(`inventoryFailureBackoff.get(${JSON.stringify(database)})`, f.context);
+    assert(retry.retryAt <= Date.now() + 1100,
+      "HTTP 503 inventory failures should retry on the next short pass, not back off for 30 seconds");
+    assert.equal(retry.attempts, 1);
+  }
+  {
+    const f = serverFixture();
     vm.runInContext("activeDatabaseReads = maximumConcurrentDatabaseReads", f.context);
     const databaseReads = Array.from({ length: 2050 }, () =>
       f.context.withDatabaseReadSlot(async () => "database-ok"));
