@@ -57,9 +57,16 @@ function configureService(f) {
     } });
     assert.equal(vm.runInContext("backgroundDatabaseReadLimit", highCapacity.context), 1000);
     assert.equal(vm.runInContext("numberMappingPrefetchConcurrency", highCapacity.context), 1000,
-      "Explicit inventory settings should allow 1,000 simultaneous database status checks");
+      "The prefetch worker pool may use its full configured background read capacity");
     assert.equal(vm.runInContext("numberPoolDatabaseConcurrency", highCapacity.context), 1000);
     assert.equal(vm.runInContext("priorityStockDatabaseConcurrency", highCapacity.context), 1000);
+    const queueBounded = serverFixture({ env: {
+      MAX_CONCURRENT_DATABASE_READS: "128",
+      FOREGROUND_DATABASE_READ_RESERVE: "64",
+      NUMBER_MAPPING_PREFETCH_CONCURRENCY: "1000"
+    } });
+    assert.equal(vm.runInContext("numberMappingPrefetchConcurrency", queueBounded.context), 64,
+      "Inventory worker timeouts must not expire while thousands of tasks wait for only 64 read slots");
   }
   {
     const f = serverFixture();

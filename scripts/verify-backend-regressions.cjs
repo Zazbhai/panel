@@ -834,6 +834,36 @@ function completedOrder() {
   }
   {
     const f = serverFixture();
+    const urls = [];
+    f.fetch = async (url) => {
+      urls.push(String(url));
+      if (String(url).endsWith("/clients.json")) {
+        return {
+          ok: true, status: 200,
+          headers: { get: (name) => name === "content-length" ? String(5 * 1024 * 1024) : null },
+          body: { getReader() { throw new Error("Oversized response must not be consumed"); } }
+        };
+      }
+      if (String(url).endsWith("/clients.json?shallow=true")) {
+        return { ok: true, status: 200, json: async () => ({ "new-device": true }) };
+      }
+      if (String(url).endsWith("/clients/new-device.json")) {
+        return { ok: true, status: 200, json: async () => ({ mobNo: "919508223683" }) };
+      }
+      throw new Error("Unexpected Firebase URL: " + url);
+    };
+    const snapshot = await f.context.fetchActiveClientsSnapshot(
+      "https://fixture.firebaseio.com", 10000, 30000, null, 0,
+      { getDeviceIds: async () => [] }
+    );
+    assert.equal(snapshot.complete, true,
+      "A large clients.json snapshot with no saved mappings must still fetch all device records for discovery");
+    assert.equal(snapshot.clients["new-device"]?.mobNo, "919508223683");
+    assert(urls.includes("https://fixture.firebaseio.com/clients/new-device.json"),
+      "An empty saved mapping list must not suppress new device discovery");
+  }
+  {
+    const f = serverFixture();
     f.setRotation({ databaseUrls: ["https://fixture.firebaseio.com"], serviceUsage: {}, orders: [completedOrder()] });
     const result = await f.request(`/stubs/handler_api.php?action=getStatus&id=${"a".repeat(24)}&api_key=${f.apiKey}`);
     assert.equal(result.body, "STATUS_OK:123456");
@@ -852,7 +882,11 @@ function completedOrder() {
       "Unexpired completed orders must recheck Firebase so later OTPs can be discovered");
   }
   {
-    const f = serverFixture({ env: { OTP_WEBHOOK_ENABLED: "false" } });
+    const f = serverFixture({ env: {
+      OTP_WEBHOOK_ENABLED: "false",
+      OTP_WEBHOOK_URL: "https://partner.test/callback",
+      OTP_WEBHOOK_SECRET: "fixture-webhook-secret"
+    } });
     const now = Date.now();
     const order = { ...completedOrder(), orderId: "b".repeat(24), status: "active",
       receivedOtp: null, receivedAt: null, receivedOtps: [], createdAt: now - 1000,
@@ -875,6 +909,10 @@ function completedOrder() {
     const second = await f.request(`/stubs/handler_api.php?action=getStatus&id=${order.orderId}&api_key=${f.apiKey}`);
     assert.equal(second.body, "STATUS_OK:777888",
       "Traditional getStatus polling must continue discovering later OTPs for an unexpired order");
+    await f.context.deliverPendingOtpWebhooks();
+    await f.context.pollOrdersForWebhook();
+    assert(f.requests.every((url) => !url.startsWith("https://partner.test/")),
+      "OTP_WEBHOOK_ENABLED=false must block delivery and polling when a webhook URL is configured");
   }
   {
     const f = serverFixture({ env: {

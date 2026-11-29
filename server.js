@@ -114,7 +114,7 @@ const defaultNumberMappingPrefetchConcurrency = Math.min(
 );
 const numberMappingPrefetchConcurrency = readPositiveIntegerEnv(
   "NUMBER_MAPPING_PREFETCH_CONCURRENCY", defaultNumberMappingPrefetchConcurrency,
-  1, Math.min(1000, backgroundDatabaseReadLimit)
+  1, backgroundDatabaseReadLimit
 );
 const numberMappingPrefetchIntervalMs = readPositiveIntegerEnv("NUMBER_MAPPING_PREFETCH_INTERVAL_MS", 15000, 5000, 300000);
 const numberMappingPrefetchTaskTimeoutMs = readPositiveIntegerEnv(
@@ -132,9 +132,13 @@ const numberMappingDiscoveryTaskTimeoutMs = readPositiveIntegerEnv(
 const numberMappingFailureCooldownMs = readPositiveIntegerEnv(
   "NUMBER_MAPPING_FAILURE_COOLDOWN_MS", 300000, 30000, 3600000
 );
-const numberPoolDatabaseConcurrency = readPositiveIntegerEnv("NUMBER_POOL_DATABASE_CONCURRENCY", 16, 1, 1000);
+const numberPoolDatabaseConcurrency = readPositiveIntegerEnv(
+  "NUMBER_POOL_DATABASE_CONCURRENCY", Math.min(16, backgroundDatabaseReadLimit),
+  1, backgroundDatabaseReadLimit
+);
 const priorityStockDatabaseConcurrency = readPositiveIntegerEnv(
-  "PRIORITY_STOCK_DATABASE_CONCURRENCY", 32, 1, 1000
+  "PRIORITY_STOCK_DATABASE_CONCURRENCY", Math.min(32, backgroundDatabaseReadLimit),
+  1, backgroundDatabaseReadLimit
 );
 const priorityStockDatabaseLimit = readPositiveIntegerEnv(
   "PRIORITY_STOCK_DATABASE_LIMIT", 1024, 8, 4096
@@ -1324,6 +1328,7 @@ async function deliverPendingOtpWebhooks() {
 }
 
 async function deliverPendingOtpWebhooksOnce() {
+  if (!otpWebhookEnabled || !otpWebhookUrl || !otpWebhookSecret) return;
   const store = await getRuntimeStore();
   // Claim a bounded batch without counting the entire outbox on every
   // one-second drain tick. Detailed totals remain available on the status API.
@@ -1359,6 +1364,7 @@ async function deliverPendingOtpWebhooksOnce() {
         else console.warn(`[OTP webhook] Full text is enabled for ${item.service}, but no saved message text was found for ${item.external_order_id}.`);
       }
       const attempt = item.attempts + 1;
+      if (!otpWebhookEnabled || !otpWebhookUrl || !otpWebhookSecret) return;
       console.log(`[OTP webhook] POST ${otpWebhookUrl} attempt ${attempt}: ${JSON.stringify(payload)}`);
       try {
         const response = await fetch(otpWebhookUrl, {
@@ -2345,11 +2351,14 @@ async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSign
       throw new Error("Firebase returned an invalid shallow clients list.");
     }
     const ids = Object.keys(shallow).filter(isValidDatabaseKey);
-    const requestedIds = options.deviceIds
-      ? new Set(options.deviceIds)
-      : options.getDeviceIds
-        ? new Set(await options.getDeviceIds())
-        : null;
+    // An empty saved-mapping list must not turn a large database into an
+    // empty snapshot. Treat it as unrestricted so discovery can find the first
+    // phone number for a database that has no saved mappings yet.
+    const requestedDeviceIds = options.deviceIds
+      ?? (options.getDeviceIds ? await options.getDeviceIds() : null);
+    const requestedIds = Array.isArray(requestedDeviceIds) && requestedDeviceIds.length
+      ? new Set(requestedDeviceIds)
+      : null;
     const idsToRead = requestedIds ? ids.filter((deviceId) => requestedIds.has(deviceId)) : ids;
     const clients = {};
     let next = 0;
