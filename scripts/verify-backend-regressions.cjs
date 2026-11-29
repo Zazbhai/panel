@@ -195,8 +195,8 @@ function completedOrder() {
     const logs = [];
     f.context.console = { error: (...args) => logs.push(args) };
     const result = await f.request("/stubs/handler_api.php?action=getStatus&id=" + order.orderId + "&api_key=" + f.apiKey);
-    assert.equal(result.status, 503, "A network fetch failure should be retryable");
-    assert.equal(result.headers["Retry-After"], "1");
+    assert.equal(result.status, 200, "An upstream read failure must not leak 502/503 to a polling client");
+    assert.equal(result.body, "STATUS_WAIT_CODE", "A later poll will retry the Firebase read");
     assert.equal(logs.length, 1, "A fetch failure should be logged once to trigger operator visibility");
     assert.deepEqual(healthSignals.map(([type]) => type), ["slow", "refresh"],
       "A failed order message fetch should record the database issue and trigger one event-driven pool refresh");

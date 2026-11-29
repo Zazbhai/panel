@@ -422,6 +422,10 @@ pre { max-height: 420px; overflow: auto; padding: 16px; background: var(--soft);
           </label>
           <span id="databaseFailureCount" class="hint" role="status" aria-live="polite">No failures recorded.</span>
         </div>
+        <div class="database-stock-toolbar">
+          <p class="hint">Remove only databases that failed in the latest completed stale check. Successful and unchecked databases stay in rotation.</p>
+          <button id="removeFailedDatabases" class="danger" type="button" disabled>Remove failed databases from rotation</button>
+        </div>
         <div class="database-stock-wrap database-failure-wrap" tabindex="0" role="region" aria-label="Database failure details; scroll to view all columns and rows">
           <table class="database-stock-table database-failure-table">
             <thead><tr><th scope="col">Database URL</th><th scope="col">Failure reason</th><th scope="col">Checked at</th></tr></thead>

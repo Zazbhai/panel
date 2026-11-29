@@ -664,6 +664,37 @@ function configureService(f) {
     assert.equal(f.runtime.snapshot().orders.length, 0);
   }
   {
+    const databases = Array.from({ length: 10 }, (_, index) =>
+      `https://parallel-${index}.firebaseio.com`);
+    const f = serverFixture({ env: {
+      NUMBER_STATUS_CHECK_CONCURRENCY: "8",
+      NUMBER_STATUS_CHECK_DEVICE_CONCURRENCY: "1",
+      MAX_CONCURRENT_DATABASE_READS: "16"
+    } });
+    f.setRotation({ initialized: true, databaseUrls: databases, serviceUsage: {}, orders: [] });
+    await f.context.getRuntimeStore();
+    const now = Date.now();
+    f.runtime.rememberBatch(databases.map((database, index) => ({
+      database, deviceId: `parallel-device-${index}`, number: String(9000000400 + index),
+      now: now - 20000, verifiedAt: now
+    })));
+    f.context.requestNumberPoolRefresh = () => {};
+    let active = 0, peak = 0;
+    f.fetch = async () => {
+      active++;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return { ok: true, status: 200, json: async () => ({ status: false }) };
+      } finally { active--; }
+    };
+    const result = await f.context.findAvailableActiveNumber("parallel", null, null,
+      Date.now() + 3000, { cachedOnly: true });
+    assert.equal(result, null, "Offline candidates must remain unavailable after parallel checks");
+    assert(peak >= 8, `Configured allocation checks should fan out across databases (observed ${peak})`);
+    assert.equal(f.runtime.snapshot().orders.length, 0, "Offline candidates must never be leased");
+  }
+  {
     const f = new serverFixture();
     const databases = [
       "https://mapped-a.firebaseio.com",

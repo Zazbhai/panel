@@ -2,6 +2,7 @@
 
 const stockButton = document.getElementById("refreshStock");
 const checkFreshStockButton = document.getElementById("checkFreshStock");
+const removeFailedDatabasesButton = document.getElementById("removeFailedDatabases");
 const stockStatus = document.getElementById("stockStatus");
 const stockCounts = document.getElementById("stockCounts");
 const stockSources = document.getElementById("stockSources");
@@ -34,6 +35,7 @@ let databaseStockHasLoaded = false;
 let databaseFailureItems = [];
 let databaseFailurePageNumber = 0;
 let databaseFailureCheckStatus = "idle";
+let failedDatabasesRemoved = false;
 
 function renderDatabaseFailures() {
   if (!databaseFailureRows) return;
@@ -147,6 +149,7 @@ async function loadManualInventoryCheckStatus() {
     databaseFailureItems = Array.isArray(state.failures) ? state.failures.filter((item) =>
       item && typeof item.database === "string" && typeof item.reason === "string") : [];
     databaseFailureCheckStatus = state.status;
+    failedDatabasesRemoved = state.status === "running" ? false : state.removalHandled === true;
     renderDatabaseFailures();
     manualInventoryCheckStatus.textContent = state.status === "running"
       ? `Checking stale database numbers: ${stockNumberFormat.format(state.completed || 0)} of ${stockNumberFormat.format(state.total || 0)} databases checked; ${stockNumberFormat.format(state.failed || 0)} failed.`
@@ -158,6 +161,10 @@ async function loadManualInventoryCheckStatus() {
             ? "The fresh database check failed. See server logs."
             : "";
     checkFreshStockButton.disabled = state.status === "running";
+    removeFailedDatabasesButton.disabled = state.status === "running"
+      || !["complete", "partial"].includes(state.status)
+      || databaseFailureItems.length === 0
+      || failedDatabasesRemoved;
   } catch {
     // The stock summary remains usable if progress status is unavailable.
   }
@@ -165,6 +172,7 @@ async function loadManualInventoryCheckStatus() {
 
 async function checkFreshStock() {
   if (checkFreshStockButton.disabled) return;
+  failedDatabasesRemoved = false;
   checkFreshStockButton.disabled = true;
   manualInventoryCheckStatus.textContent = "Starting a fresh check of stale databases…";
   try {
@@ -176,6 +184,36 @@ async function checkFreshStock() {
   } catch (error) {
     manualInventoryCheckStatus.textContent = error.message || "Could not start the fresh database check.";
     checkFreshStockButton.disabled = false;
+  }
+}
+
+async function removeFailedDatabases() {
+  const databaseUrls = [...new Set(databaseFailureItems.map((item) => item.database))];
+  if (!databaseUrls.length || removeFailedDatabasesButton.disabled) return;
+  const confirmed = window.confirm(
+    `Remove ${stockNumberFormat.format(databaseUrls.length)} database${databaseUrls.length === 1 ? "" : "s"} that failed the latest stale check from rotation? Their saved stock records will remain stored.`
+  );
+  if (!confirmed) return;
+  removeFailedDatabasesButton.disabled = true;
+  manualInventoryCheckStatus.textContent = "Removing failed databases from rotation…";
+  try {
+    const response = await window.dashboardApiFetch("/api/stocks/remove-failed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({})
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result?.error || `Could not remove failed databases (HTTP ${response.status}).`);
+    const removed = Array.isArray(result.removed) ? result.removed.length : 0;
+    failedDatabasesRemoved = true;
+    removeFailedDatabasesButton.disabled = true;
+    manualInventoryCheckStatus.textContent = removed
+      ? `Removed ${stockNumberFormat.format(removed)} failed database${removed === 1 ? "" : "s"} from rotation. Saved inventory records remain stored.`
+      : "None of the failed databases were still in rotation.";
+    await loadStock();
+  } catch (error) {
+    manualInventoryCheckStatus.textContent = error.message || "Could not remove failed databases from rotation.";
+    removeFailedDatabasesButton.disabled = false;
   }
 }
 
@@ -258,6 +296,7 @@ databaseFailureNext?.addEventListener("click", () => {
   renderDatabaseFailures();
 });
 checkFreshStockButton?.addEventListener("click", checkFreshStock);
+removeFailedDatabasesButton?.addEventListener("click", removeFailedDatabases);
 databaseStockSearch?.addEventListener("input", () => {
   databaseStockPageNumber = 0;
   renderDatabaseStock();

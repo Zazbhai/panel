@@ -86,6 +86,10 @@ class AsyncRuntimeStore {
     });
   }
   methodPriority(method) {
+    // Allocation claims are latency-sensitive write transactions. Keep them
+    // ahead of inventory refreshes, candidate pagination, and other queued
+    // background work so a busy discovery pass cannot delay getNumber.
+    if (["claimReady", "claimAny", "claim"].includes(method)) return 0;
     if (["getOrder", "findOrderByExternalId", "rebuySource", "metadata", "getRecentOrders"].includes(method)) return 0;
     if (["updateOrderState", "setStatus", "setExternalOrderId", "markPartnerOrderVerified"].includes(method)) return 1;
     if (["rememberBatch", "refreshDatabaseInventory", "markDatabaseOnline", "markOnline"].includes(method)) return 3;

@@ -64,6 +64,9 @@ const reservedNumbers = new Map();
 const activeNumberCacheTtlMs = 30000;
 const numberFetchTimeoutMs = 30000;
 const numberStatusCheckTimeoutMs = readPositiveIntegerEnv("NUMBER_STATUS_CHECK_TIMEOUT_MS", 1500, 500, 10000);
+const numberBackgroundDatabaseTimeoutMs = readPositiveIntegerEnv(
+  "NUMBER_BACKGROUND_DATABASE_TIMEOUT_MS", 5000, 1000, 30000
+);
 const numberStatusCheckDatabaseLimit = readPositiveIntegerEnv("NUMBER_STATUS_CHECK_DATABASE_LIMIT", 64, 1, 128);
 // A full sweep spans many databases; keep each verified status usable long
 // enough for the leader to complete its next rolling pass.
@@ -92,9 +95,10 @@ const foregroundDatabaseReadReserve = Math.min(maximumConcurrentDatabaseReads - 
   Math.max(1, maximumConcurrentDatabaseReads - 1)
 ));
 const backgroundDatabaseReadLimit = Math.max(1, maximumConcurrentDatabaseReads - foregroundDatabaseReadReserve);
-const numberStatusCheckConcurrency = Math.max(1, Math.min(3, maximumConcurrentDatabaseReads));
+const numberStatusCheckConcurrency = Math.min(maximumConcurrentDatabaseReads,
+  readPositiveIntegerEnv("NUMBER_STATUS_CHECK_CONCURRENCY", 8, 1, 16));
 const numberStatusCheckDeviceConcurrency = readPositiveIntegerEnv(
-  "NUMBER_STATUS_CHECK_DEVICE_CONCURRENCY", 4, 1, 16
+  "NUMBER_STATUS_CHECK_DEVICE_CONCURRENCY", 8, 1, 16
 );
 const numberMappingPrefetchConcurrency = readPositiveIntegerEnv("NUMBER_MAPPING_PREFETCH_CONCURRENCY", 30, 1, 32);
 const numberMappingPrefetchIntervalMs = readPositiveIntegerEnv("NUMBER_MAPPING_PREFETCH_INTERVAL_MS", 15000, 5000, 300000);
@@ -110,7 +114,9 @@ const numberMappingDiscoveryConcurrency = readPositiveIntegerEnv(
 const numberMappingDiscoveryTaskTimeoutMs = readPositiveIntegerEnv(
   "NUMBER_MAPPING_DISCOVERY_TASK_TIMEOUT_MS", 60000, 10000, 300000
 );
-const numberReadyQueueWaitMs = readPositiveIntegerEnv("NUMBER_READY_QUEUE_WAIT_MS", 100, 10, 1000);
+const numberMappingFailureCooldownMs = readPositiveIntegerEnv(
+  "NUMBER_MAPPING_FAILURE_COOLDOWN_MS", 300000, 30000, 3600000
+);
 const numberPoolDatabaseConcurrency = readPositiveIntegerEnv("NUMBER_POOL_DATABASE_CONCURRENCY", 2, 1, 8);
 const priorityStockDatabaseConcurrency = readPositiveIntegerEnv(
   "PRIORITY_STOCK_DATABASE_CONCURRENCY", 8, 1, 16
@@ -183,6 +189,7 @@ const activeNumberPoolRefills = new Map();
 const numberPoolFailures = new Map();
 const serviceAllocationOperations = new Map();
 const slowDatabases = new Map();
+const inventoryFailureBackoff = new Map();
 // A compact freshness marker for clients.json. Large clients.json payloads are
 // intentionally excluded from the shared object cache, but their online state
 // still remains valid for the short allocation window after a pool scan.
@@ -195,7 +202,10 @@ let databaseStockSummaryCache = null;
 let databaseStockSummaryPending = null;
 let numberMappingPrefetchPromise = null;
 let manualInventoryCheckPromise = null;
-let manualInventoryCheckState = { status: "idle", total: 0, completed: 0, failed: 0, failures: [], checkedAt: null };
+let manualInventoryCheckState = {
+  status: "idle", total: 0, completed: 0, failed: 0, failures: [], checkedAt: null,
+  removalHandled: false, removed: []
+};
 let numberMappingPrefetchAbortController = null;
 let numberMappingPrefetchLastProgressAt = 0;
 let numberMappingPrefetchRunId = 0;
@@ -1402,7 +1412,8 @@ async function prefetchAllNumberMappings() {
   // A complete sweep can take longer than one freshness window. Continue from
   // databases whose durable status is stale instead of rescanning fresh ones.
   const pendingDatabases = databases.filter((database) =>
-    (checkedAtByDatabase.get(database) || 0) <= freshUntil);
+    (checkedAtByDatabase.get(database) || 0) <= freshUntil
+      && (inventoryFailureBackoff.get(database)?.retryAt || 0) <= Date.now());
   numberMappingPrefetchState.completed = databases.length - pendingDatabases.length;
   let refreshedMappingCount = 0;
   const failedDatabases = new Set();
@@ -1436,11 +1447,13 @@ async function prefetchAllNumberMappings() {
         const mappingCount = await waitForAbortable(store.call("refreshDatabaseInventory", {
           database, onlineDeviceIds: [...onlineIds], now: checkedAt
         }), taskController.signal);
+        inventoryFailureBackoff.delete(database);
         refreshedMappingCount += mappingCount;
       } catch (error) {
         if (runController.signal.aborted) throw error;
         failed = true;
         failedDatabases.add(database);
+        noteInventoryFailure(database);
         const reason = error?.status ? `HTTP ${error.status}` : error?.code || error?.name || "request failed";
         console.warn(`Inventory status refresh failed for database ${databaseIndex + 1}/${databases.length}: ${reason}`);
       } finally {
@@ -1462,6 +1475,12 @@ async function prefetchAllNumberMappings() {
     while (discoveryNext < databases.length) {
       throwIfAborted(runController.signal);
       const database = databases[discoveryNext++];
+      if (failedDatabases.has(database)
+        || (inventoryFailureBackoff.get(database)?.retryAt || 0) > Date.now()) {
+        numberMappingPrefetchState.discoveryCompleted += 1;
+        numberMappingPrefetchLastProgressAt = Date.now();
+        continue;
+      }
       const taskController = new AbortController();
       const abortTask = () => taskController.abort();
       const taskTimeout = setTimeout(() => taskController.abort(), numberMappingDiscoveryTaskTimeoutMs);
@@ -1493,6 +1512,7 @@ async function prefetchAllNumberMappings() {
         ), taskController.signal);
         if (discovery.messageReadFailures > 0) {
           discoveryFailures += 1;
+          noteInventoryFailure(database);
           if (!failedDatabases.has(database)) {
             failedDatabases.add(database);
             numberMappingPrefetchState.failed += 1;
@@ -1501,6 +1521,7 @@ async function prefetchAllNumberMappings() {
       } catch (error) {
         if (runController.signal.aborted) throw error;
         discoveryFailures += 1;
+        noteInventoryFailure(database);
         if (!failedDatabases.has(database)) {
           failedDatabases.add(database);
           numberMappingPrefetchState.failed += 1;
@@ -1547,6 +1568,13 @@ function startNumberMappingPrefetch() {
   return numberMappingPrefetchPromise;
 }
 
+function noteInventoryFailure(database) {
+  const previous = inventoryFailureBackoff.get(database);
+  const attempts = Math.min(6, (previous?.attempts || 0) + 1);
+  const cooldownMs = Math.min(numberMappingFailureCooldownMs, 30000 * (2 ** (attempts - 1)));
+  inventoryFailureBackoff.set(database, { attempts, retryAt: Date.now() + cooldownMs });
+}
+
 function inventoryCheckFailureReason(error) {
   if (error?.status) {
     const labels = {
@@ -1567,7 +1595,8 @@ function inventoryCheckFailureReason(error) {
 function startManualInventoryCheck() {
   if (manualInventoryCheckPromise) return manualInventoryCheckPromise;
   manualInventoryCheckState = {
-    status: "running", total: 0, completed: 0, failed: 0, failures: [], checkedAt: null
+    status: "running", total: 0, completed: 0, failed: 0, failures: [], checkedAt: null,
+    removalHandled: false, removed: []
   };
   manualInventoryCheckPromise = (async () => {
     const store = await getRuntimeStore();
@@ -1579,12 +1608,14 @@ function startManualInventoryCheck() {
     const stale = databases.filter((database) => (checkedAt.get(database) || 0) <= cutoff);
     if (!stale.length) {
       manualInventoryCheckState = {
-        status: "complete", total: 0, completed: 0, failed: 0, failures: [], checkedAt: Date.now()
+        status: "complete", total: 0, completed: 0, failed: 0, failures: [], checkedAt: Date.now(),
+        removalHandled: false, removed: []
       };
       return { ...manualInventoryCheckState };
     }
     manualInventoryCheckState = {
-      status: "running", total: stale.length, completed: 0, failed: 0, failures: [], checkedAt: null
+      status: "running", total: stale.length, completed: 0, failed: 0, failures: [], checkedAt: null,
+      removalHandled: false, removed: []
     };
     let next = 0;
     const worker = async () => {
@@ -2217,9 +2248,10 @@ function rememberActiveClientIds(database, clients, expiresAt) {
 }
 
 async function readActiveNumbers(database, isAvailable = () => true, parentSignal = null, requiredCandidates = 1, excludedNumbers = null, scanAll = false, onDiscover = null, readPriority = scanAll ? 1 : 0, preserveEmptySnapshot = false, messageReadBudget = null) {
+  const databaseTimeoutMs = readPriority > 0 ? numberBackgroundDatabaseTimeoutMs : numberFetchTimeoutMs;
   const clients = await fetchSharedDatabaseJson(
     `${database}/clients.json`,
-    numberFetchTimeoutMs,
+    databaseTimeoutMs,
     activeClientsCacheTtlMs,
     parentSignal,
     readPriority
@@ -2309,7 +2341,7 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
             deviceId,
             number: getLatestCarrierNumber(await fetchSharedDatabaseJson(
               `${database}/messages/${encodeURIComponent(deviceId)}.json`,
-              numberFetchTimeoutMs, numberMessagesCacheTtlMs, batchController.signal, readPriority
+              databaseTimeoutMs, numberMessagesCacheTtlMs, batchController.signal, readPriority
             ))
           };
         } catch (error) {
@@ -2351,7 +2383,7 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
       deviceId,
       number: getLatestCarrierNumber(await fetchSharedDatabaseJson(
         database + "/messages/" + encodeURIComponent(deviceId) + ".json",
-        numberFetchTimeoutMs,
+        databaseTimeoutMs,
         numberMessagesCacheTtlMs,
         batchController.signal,
         readPriority
@@ -2993,11 +3025,10 @@ async function findAvailableActiveNumber(
     const queueKey = normalizeServiceName(service).toLowerCase();
     let readyQueue = readyNumberQueues.get(queueKey) || [];
     if (readyQueue.length < numberReadyQueueRefillThreshold) {
-      const refresh = refreshReadyNumberQueue(queueKey, store).catch(() => null);
-      if (!readyQueue.length) {
-        await Promise.race([refresh, new Promise((resolve) => setTimeout(resolve, numberReadyQueueWaitMs))]);
-      }
-      readyQueue = readyNumberQueues.get(queueKey) || [];
+      // Refresh the process-local queue for later requests, but do not make
+      // this allocation wait on a second SQLite round trip after claimReady
+      // already found no shared ready stock. Continue directly to candidates.
+      void refreshReadyNumberQueue(queueKey, store).catch(() => null);
     }
     while (readyQueue.length) {
       const queuedCandidate = readyQueue.shift();
@@ -3706,20 +3737,11 @@ async function handleLocalOtpRequest(requestUrl, response) {
         sendText(response, 200, await getStatusOkText(reservation));
         return;
       }
-      const retryAfterMs = error.retryAfterMs || (temporarilyUnavailable ? 1000 : 0);
-      const headers = retryAfterMs > 0
-        ? { "Retry-After": String(Math.max(1, Math.ceil(retryAfterMs / 1000))) }
-        : {};
-      sendJson(response, temporarilyUnavailable ? 503 : 502, {
-        error: error.code === "RESPONSE_TOO_LARGE"
-          ? "Firebase message data exceeded the 4 MB safety limit."
-          : temporarilyUnavailable
-            ? "The active client database is temporarily unavailable. Retry shortly."
-            : "Could not read SMS messages from the active client.",
-        code: error.code === "RESPONSE_TOO_LARGE"
-          ? "UPSTREAM_RESPONSE_TOO_LARGE"
-          : "UPSTREAM_UNAVAILABLE"
-      }, headers);
+      // The SMS API's normal pending response is more useful to pollers than
+      // forwarding transient Firebase/network/queue failures as HTTP 502/503.
+      // Keep the failure visible in server logs and let the next getStatus poll
+      // retry the upstream read. If an OTP was already saved, return it above.
+      sendText(response, 200, "STATUS_WAIT_CODE");
       return;
     }
     let configuredServices;
@@ -4402,6 +4424,75 @@ async function handleRequest(request, response) {
     }
     if (!manualInventoryCheckPromise) void startManualInventoryCheck();
     sendJson(response, 202, manualInventoryCheckState);
+    return;
+  }
+  if (requestUrl.pathname === "/api/stocks/remove-failed") {
+    if (request.method !== "POST") {
+      response.writeHead(405, { Allow: "POST" });
+      response.end("Method Not Allowed");
+      return;
+    }
+    if (manualInventoryCheckState.status === "running") {
+      sendJson(response, 409, { error: "Wait for the stale database check to finish.", code: "CHECK_IN_PROGRESS" });
+      return;
+    }
+    if (!["complete", "partial"].includes(manualInventoryCheckState.status)) {
+      sendJson(response, 409, { error: "Run a stale database check before removing failed databases.", code: "CHECK_REQUIRED" });
+      return;
+    }
+    let input;
+    try {
+      input = await readJsonBody(request, maximumRotationRequestBytes);
+    } catch (error) {
+      sendJson(response, error.statusCode || 400, { error: error.message });
+      return;
+    }
+    if (!input || (input.databaseUrls !== undefined
+      && (!Array.isArray(input.databaseUrls) || input.databaseUrls.length > 1000))) {
+      sendJson(response, 400, { error: "Provide a valid failed databaseUrls list, or omit it to remove all latest check failures." });
+      return;
+    }
+    const failed = new Set(manualInventoryCheckState.failures.map((item) => item.database));
+    const requested = new Set();
+    const invalid = [];
+    for (const value of input.databaseUrls ?? failed) {
+      if (typeof value !== "string") {
+        invalid.push(String(value));
+        continue;
+      }
+      try {
+        const normalized = normalizeDatabaseUrl(value.trim());
+        if (failed.has(normalized)) requested.add(normalized);
+        else invalid.push(normalized);
+      } catch {
+        invalid.push(value.trim());
+      }
+    }
+    if (!requested.size) {
+      sendJson(response, 400, { error: "None of the supplied URLs failed in the latest stale check.", invalid });
+      return;
+    }
+    try {
+      const result = await withRotationLock(async () => {
+        const state = await readRotationMetadata();
+        const current = new Set(state.databaseUrls);
+        const removable = [...requested].filter((url) => current.has(url));
+        if (state.databaseUrls.length - removable.length < 1) {
+          const error = new Error("At least one database must remain in rotation.");
+          error.statusCode = 409;
+          throw error;
+        }
+        state.databaseUrls = state.databaseUrls.filter((url) => !requested.has(url));
+        await saveRotationMetadata(state);
+        return { removed: removable, remaining: state.databaseUrls };
+      });
+      manualInventoryCheckState = {
+        ...manualInventoryCheckState, removalHandled: true, removed: result.removed
+      };
+      sendJson(response, 200, { ...result, skipped: invalid });
+    } catch (error) {
+      sendJson(response, error.statusCode || 500, { error: error.message || "Could not remove failed databases." });
+    }
     return;
   }
   if (requestUrl.pathname === "/api/rotation/device-stats") {
