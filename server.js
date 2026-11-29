@@ -194,6 +194,9 @@ const numberPoolFailures = new Map();
 const serviceAllocationOperations = new Map();
 const slowDatabases = new Map();
 const inventoryFailureBackoff = new Map();
+const automaticRotationRemovalThreshold = 3;
+const automaticRotationRemovalQueue = new Set();
+let automaticRotationRemovalPromise = null;
 // A compact freshness marker for clients.json. Large clients.json payloads are
 // intentionally excluded from the shared object cache, but their online state
 // still remains valid for the short allocation window after a pool scan.
@@ -1481,6 +1484,95 @@ async function prefetchAllNumberMappings() {
   numberMappingPrefetchState.completed = databases.length - pendingDatabases.length;
   let refreshedMappingCount = 0;
   const failedDatabases = new Set();
+  const pendingSet = new Set(pendingDatabases);
+  const discoveryQueue = databases.filter((database) => !pendingSet.has(database))
+    .map((database) => ({ database, snapshot: null }));
+  let statusRefreshDone = false;
+  const discoveryWaiters = new Set();
+  const signalDiscoveryWorkers = () => {
+    for (const wake of discoveryWaiters) wake();
+    discoveryWaiters.clear();
+  };
+  const takeDiscoveryDatabase = async () => {
+    while (!discoveryQueue.length && !statusRefreshDone) {
+      await new Promise((resolve) => { discoveryWaiters.add(resolve); });
+    }
+    return discoveryQueue.shift() || null;
+  };
+  let discoveryFailures = 0;
+  const discoverDatabase = async (database, snapshotOverride = null) => {
+    if (failedDatabases.has(database)
+      || (inventoryFailureBackoff.get(database)?.retryAt || 0) > Date.now()) {
+      numberMappingPrefetchState.discoveryCompleted += 1;
+      numberMappingPrefetchLastProgressAt = Date.now();
+      return;
+    }
+    const taskController = new AbortController();
+    const abortTask = () => taskController.abort();
+    const taskTimeout = setTimeout(() => taskController.abort(), numberMappingDiscoveryTaskTimeoutMs);
+    runController.signal.addEventListener("abort", abortTask, { once: true });
+    try {
+      const discovery = await waitForAbortable(readActiveNumbers(
+        database,
+        () => true,
+        taskController.signal,
+        2,
+        null,
+        true,
+        async (entries, checkedAt) => {
+          const mappings = entries.filter((entry) => entry.number).map((entry) => ({
+            database,
+            deviceId: entry.deviceId,
+            number: entry.number,
+            online: true,
+            now: checkedAt,
+            verifiedAt: checkedAt
+          }));
+          if (!mappings.length) return;
+          await store.call("rememberBatch", mappings);
+          numberMappingPrefetchState.mappings += mappings.length;
+          numberMappingPrefetchLastProgressAt = Date.now();
+        },
+        1,
+        true,
+        null,
+        snapshotOverride?.complete ? snapshotOverride : null
+      ), taskController.signal);
+      if (discovery.messageReadFailures > 0) {
+        discoveryFailures += 1;
+        if (!failedDatabases.has(database)) {
+          failedDatabases.add(database);
+          numberMappingPrefetchState.failed += 1;
+        }
+      }
+    } catch (error) {
+      if (runController.signal.aborted) throw error;
+      discoveryFailures += 1;
+      noteInventoryFailure(database, error);
+      if (!failedDatabases.has(database)) {
+        failedDatabases.add(database);
+        numberMappingPrefetchState.failed += 1;
+      }
+      console.warn("Number mapping discovery failed for database " + database + ": "
+        + (error?.status ? "HTTP " + error.status : error?.code || error?.name || "request failed"));
+    } finally {
+      clearTimeout(taskTimeout);
+      runController.signal.removeEventListener("abort", abortTask);
+      numberMappingPrefetchState.discoveryCompleted += 1;
+      numberMappingPrefetchLastProgressAt = Date.now();
+    }
+  };
+  const discoveryWorker = async () => {
+    while (true) {
+      throwIfAborted(runController.signal);
+      const item = await takeDiscoveryDatabase();
+      if (!item) return;
+      await discoverDatabase(item.database, item.snapshot);
+    }
+  };
+  const discoveryWorkers = Array.from(
+    { length: Math.min(numberMappingDiscoveryConcurrency, databases.length) }, discoveryWorker
+  );
   let nextDatabase = 0;
   const refreshDatabase = async () => {
     while (nextDatabase < pendingDatabases.length) {
@@ -1496,10 +1588,12 @@ async function prefetchAllNumberMappings() {
         const clientsEndpoint = `${database}/clients.json`;
         deleteSharedDatabaseCacheEntry(clientsEndpoint);
         sharedDatabaseJsonErrors.delete(clientsEndpoint);
-        const knownMappings = await waitForAbortable(store.call("mappings", database), taskController.signal);
         const snapshot = await fetchActiveClientsSnapshot(
           database, numberBackgroundDatabaseTimeoutMs, numberMappingPrefetchIntervalMs,
-          taskController.signal, 1, { deviceIds: knownMappings.map((item) => item.deviceId) }
+          taskController.signal, 1, {
+            getDeviceIds: async () => (await waitForAbortable(store.call("mappings", database), taskController.signal))
+              .map((item) => item.deviceId)
+          }
         );
         const clients = snapshot.clients;
         throwIfAborted(runController.signal);
@@ -1517,11 +1611,14 @@ async function prefetchAllNumberMappings() {
             await waitForAbortable(store.call("recordDatabaseCheck", { database, now: checkedAt }), taskController.signal), 0);
         inventoryFailureBackoff.delete(database);
         refreshedMappingCount += mappingCount;
+        discoveryQueue.push({ database, snapshot });
+        signalDiscoveryWorkers();
       } catch (error) {
         if (runController.signal.aborted) throw error;
         failed = true;
         failedDatabases.add(database);
-        noteInventoryFailure(database);
+        numberMappingPrefetchState.discoveryCompleted += 1;
+        noteInventoryFailure(database, error);
         const reason = error?.status ? `HTTP ${error.status}` : error?.code || error?.name || "request failed";
         console.warn(`Inventory status refresh failed for database ${databaseIndex + 1}/${databases.length}: ${reason}`);
       } finally {
@@ -1536,77 +1633,9 @@ async function prefetchAllNumberMappings() {
   await Promise.all(Array.from(
     { length: Math.min(numberMappingPrefetchConcurrency, pendingDatabases.length) }, refreshDatabase
   ));
-  numberMappingPrefetchState.status = "discovering";
-  let discoveryNext = 0;
-  let discoveryFailures = 0;
-  const discoverDatabase = async () => {
-    while (discoveryNext < databases.length) {
-      throwIfAborted(runController.signal);
-      const database = databases[discoveryNext++];
-      if (failedDatabases.has(database)
-        || (inventoryFailureBackoff.get(database)?.retryAt || 0) > Date.now()) {
-        numberMappingPrefetchState.discoveryCompleted += 1;
-        numberMappingPrefetchLastProgressAt = Date.now();
-        continue;
-      }
-      const taskController = new AbortController();
-      const abortTask = () => taskController.abort();
-      const taskTimeout = setTimeout(() => taskController.abort(), numberMappingDiscoveryTaskTimeoutMs);
-      runController.signal.addEventListener("abort", abortTask, { once: true });
-      try {
-        const discovery = await waitForAbortable(readActiveNumbers(
-          database,
-          () => true,
-          taskController.signal,
-          2,
-          null,
-          true,
-          async (entries, checkedAt) => {
-            const mappings = entries.filter((entry) => entry.number).map((entry) => ({
-              database,
-              deviceId: entry.deviceId,
-              number: entry.number,
-              online: true,
-              now: checkedAt,
-              verifiedAt: checkedAt
-            }));
-            if (!mappings.length) return;
-            await store.call("rememberBatch", mappings);
-            numberMappingPrefetchState.mappings += mappings.length;
-            numberMappingPrefetchLastProgressAt = Date.now();
-          },
-          1,
-          true
-        ), taskController.signal);
-        if (discovery.messageReadFailures > 0) {
-          discoveryFailures += 1;
-          noteInventoryFailure(database);
-          if (!failedDatabases.has(database)) {
-            failedDatabases.add(database);
-            numberMappingPrefetchState.failed += 1;
-          }
-        }
-      } catch (error) {
-        if (runController.signal.aborted) throw error;
-        discoveryFailures += 1;
-        noteInventoryFailure(database);
-        if (!failedDatabases.has(database)) {
-          failedDatabases.add(database);
-          numberMappingPrefetchState.failed += 1;
-        }
-        console.warn("Number mapping discovery failed for database " + database + ": "
-          + (error?.status ? "HTTP " + error.status : error?.code || error?.name || "request failed"));
-      } finally {
-        clearTimeout(taskTimeout);
-        runController.signal.removeEventListener("abort", abortTask);
-        numberMappingPrefetchState.discoveryCompleted += 1;
-        numberMappingPrefetchLastProgressAt = Date.now();
-      }
-    }
-  };
-  await Promise.all(Array.from(
-    { length: Math.min(numberMappingDiscoveryConcurrency, databases.length) }, discoverDatabase
-  ));
+  statusRefreshDone = true;
+  signalDiscoveryWorkers();
+  await Promise.all(discoveryWorkers);
   numberMappingPrefetchState.mappings = Math.max(
     progress.mappings || 0, refreshedMappingCount, numberMappingPrefetchState.mappings || 0
   );
@@ -1641,6 +1670,44 @@ function noteInventoryFailure(database) {
   const attempts = Math.min(6, (previous?.attempts || 0) + 1);
   const cooldownMs = Math.min(numberMappingFailureCooldownMs, 30000 * (2 ** (attempts - 1)));
   inventoryFailureBackoff.set(database, { attempts, retryAt: Date.now() + cooldownMs });
+  if (attempts >= automaticRotationRemovalThreshold) {
+    automaticRotationRemovalQueue.add(database);
+    void flushAutomaticRotationRemovalQueue();
+  }
+}
+
+function flushAutomaticRotationRemovalQueue() {
+  if (automaticRotationRemovalPromise) return automaticRotationRemovalPromise;
+  automaticRotationRemovalPromise = (async () => {
+    while (automaticRotationRemovalQueue.size) {
+      const requested = [...automaticRotationRemovalQueue];
+      requested.forEach((database) => automaticRotationRemovalQueue.delete(database));
+      try {
+        const result = await withRotationLock(async () => {
+          const state = await readRotationMetadata();
+          const failed = new Set(requested);
+          const removable = state.databaseUrls.filter((database) => failed.has(database));
+          // Never allow an automated failure sweep to empty the rotation.
+          const remaining = state.databaseUrls.filter((database) => !failed.has(database));
+          if (!removable.length || !remaining.length) return [];
+          const removed = removable;
+          state.databaseUrls = remaining;
+          await saveRotationMetadata(state);
+          return removed;
+        });
+        for (const database of result) {
+          inventoryFailureBackoff.delete(database);
+          console.warn(`Removed database from rotation after ${automaticRotationRemovalThreshold} consecutive inventory failures: ${database}`);
+        }
+      } catch (error) {
+        console.error("Could not automatically remove repeatedly failing databases from rotation:", error.message);
+      }
+    }
+  })().finally(() => {
+    automaticRotationRemovalPromise = null;
+    if (automaticRotationRemovalQueue.size) void flushAutomaticRotationRemovalQueue();
+  });
+  return automaticRotationRemovalPromise;
 }
 
 function inventoryCheckFailureReason(error) {
@@ -1710,10 +1777,12 @@ function startManualInventoryCheck() {
             })));
             await store.call("recordDatabaseCheck", { database, now });
           }
+          inventoryFailureBackoff.delete(database);
         } catch (error) {
           const reason = inventoryCheckFailureReason(error);
           manualInventoryCheckState.failures.push({ database, reason, checkedAt: Date.now() });
           manualInventoryCheckState.failed += 1;
+          noteInventoryFailure(database);
           console.warn("Manual inventory status check failed for " + database + ": " + reason);
         } finally {
           manualInventoryCheckState.completed += 1;
@@ -2201,7 +2270,11 @@ async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSign
       throw new Error("Firebase returned an invalid shallow clients list.");
     }
     const ids = Object.keys(shallow).filter(isValidDatabaseKey);
-    const requestedIds = options.deviceIds ? new Set(options.deviceIds) : null;
+    const requestedIds = options.deviceIds
+      ? new Set(options.deviceIds)
+      : options.getDeviceIds
+        ? new Set(await options.getDeviceIds())
+        : null;
     const idsToRead = requestedIds ? ids.filter((deviceId) => requestedIds.has(deviceId)) : ids;
     const clients = {};
     let next = 0;
@@ -2387,13 +2460,13 @@ function rememberPartialActiveClientIds(database, clients, expiresAt) {
   return onlineIds;
 }
 
-async function readActiveNumbers(database, isAvailable = () => true, parentSignal = null, requiredCandidates = 1, excludedNumbers = null, scanAll = false, onDiscover = null, readPriority = scanAll ? 1 : 0, preserveEmptySnapshot = false, messageReadBudget = null) {
+async function readActiveNumbers(database, isAvailable = () => true, parentSignal = null, requiredCandidates = 1, excludedNumbers = null, scanAll = false, onDiscover = null, readPriority = scanAll ? 1 : 0, preserveEmptySnapshot = false, messageReadBudget = null, snapshotOverride = null) {
   const databaseTimeoutMs = readPriority > 0 ? numberBackgroundDatabaseTimeoutMs : numberFetchTimeoutMs;
   const store = await getRuntimeStore();
   // Request-path checks only need to revalidate saved devices. Full discovery
   // deliberately reads every shallow client ID so new mappings are found.
   const knownMappings = await store.call("mappings", database);
-  const clientSnapshot = await fetchActiveClientsSnapshot(
+  const clientSnapshot = snapshotOverride || await fetchActiveClientsSnapshot(
     database, databaseTimeoutMs, activeClientsCacheTtlMs, parentSignal, readPriority,
     scanAll || !knownMappings.length ? {} : { deviceIds: knownMappings.map((item) => item.deviceId) }
   );

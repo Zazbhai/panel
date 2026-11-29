@@ -99,6 +99,34 @@ function configureService(f) {
   }
   {
     const f = serverFixture();
+    const databases = ["https://prefetch-slow.firebaseio.com", "https://prefetch-fast.firebaseio.com"];
+    await f.context.getRuntimeStore();
+    f.context.readRotationMetadata = async () => ({ databaseUrls: databases });
+    let releaseSlow;
+    const slow = new Promise((resolve) => { releaseSlow = resolve; });
+    f.fetch = async (url) => {
+      if (url.startsWith(databases[0])) await slow;
+      const clients = url.startsWith(databases[1])
+        ? { device: { status: true, mobNo: "9000000010" } }
+        : {};
+      return { ok: true, status: 200, json: async () => clients };
+    };
+    const preparation = f.context.prefetchAllNumberMappings();
+    try {
+      for (let attempt = 0; attempt < 20 && !f.runtime.candidates({
+        service: "fixture", databases, limit: 10, freshOnly: true
+      }).length; attempt++) await turn();
+      assert.equal(f.runtime.candidates({ service: "fixture", databases, limit: 10, freshOnly: true }).length, 1,
+        "A fast database should become usable while another database's status request is still pending");
+      assert.equal(f.mappingPrefetchState().completed, 1,
+        "Status progress should continue independently of number discovery");
+    } finally {
+      releaseSlow();
+      await preparation;
+    }
+  }
+  {
+    const f = serverFixture();
     let releaseSlow;
     const slow = new Promise((resolve) => { releaseSlow = resolve; });
     const saved = [];
