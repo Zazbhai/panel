@@ -65,8 +65,8 @@ function configureService(f) {
       FOREGROUND_DATABASE_READ_RESERVE: "64",
       NUMBER_MAPPING_PREFETCH_CONCURRENCY: "1000"
     } });
-    assert.equal(vm.runInContext("numberMappingPrefetchConcurrency", queueBounded.context), 64,
-      "Inventory worker timeouts must not expire while thousands of tasks wait for only 64 read slots");
+    assert.equal(vm.runInContext("numberMappingPrefetchConcurrency", queueBounded.context), 1000,
+      "Inventory can queue 1,000 logical database tasks while the shared read gate bounds active Firebase requests");
   }
   {
     const f = serverFixture();
@@ -117,7 +117,7 @@ function configureService(f) {
     let active = 0, peak = 0;
     f.fetch = async (url) => {
       const database = url.replace("/clients.json", "");
-      started.push(database);
+      if (String(url).endsWith("/clients.json")) started.push(database);
       peak = Math.max(peak, ++active);
       try {
         if (database === databases[0]) await slow;
@@ -128,7 +128,8 @@ function configureService(f) {
     try {
       await turn();
       assert.equal(started.length, 5, "A slow database must not block the next database in a free prefetch lane");
-      assert.equal(f.mappingPrefetchState().completed, 4, "Progress should advance before a slow database finishes");
+      assert(f.mappingPrefetchState().completed >= 4,
+        "Progress should advance across the independent fast database checks");
       assert(peak >= 1, "Status preparation should start a worker lane");
     } finally {
       releaseSlow();

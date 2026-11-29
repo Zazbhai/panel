@@ -114,7 +114,7 @@ const defaultNumberMappingPrefetchConcurrency = Math.min(
 );
 const numberMappingPrefetchConcurrency = readPositiveIntegerEnv(
   "NUMBER_MAPPING_PREFETCH_CONCURRENCY", defaultNumberMappingPrefetchConcurrency,
-  1, backgroundDatabaseReadLimit
+  1, 1000
 );
 const numberMappingPrefetchIntervalMs = readPositiveIntegerEnv("NUMBER_MAPPING_PREFETCH_INTERVAL_MS", 15000, 5000, 300000);
 const numberMappingPrefetchTaskTimeoutMs = readPositiveIntegerEnv(
@@ -2331,19 +2331,23 @@ function deleteSharedDatabaseCacheEntry(key) {
 // bounded per-client reads below avoid downloading unrelated records.
 async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSignal = null, priority = 0, options = {}) {
   const endpoint = `${database}/clients.json`;
-  try {
-    const clients = await fetchSharedDatabaseJson(endpoint, timeoutMs, ttlMs, parentSignal, priority);
-    if (!clients || typeof clients !== "object" || Array.isArray(clients)) {
-      throw new Error("Firebase returned an invalid clients list.");
+  if (options.preferShallow !== true) {
+    try {
+      const clients = await fetchSharedDatabaseJson(endpoint, timeoutMs, ttlMs, parentSignal, priority);
+      if (!clients || typeof clients !== "object" || Array.isArray(clients)) {
+        throw new Error("Firebase returned an invalid clients list.");
+      }
+      const cached = sharedDatabaseJsonCache.get(endpoint);
+      return {
+        clients,
+        complete: true,
+        expiresAt: cached?.expiresAt > Date.now() ? cached.expiresAt : Date.now() + ttlMs
+      };
+    } catch (error) {
+      if (error?.code !== "RESPONSE_TOO_LARGE") throw error;
     }
-    const cached = sharedDatabaseJsonCache.get(endpoint);
-    return {
-      clients,
-      complete: true,
-      expiresAt: cached?.expiresAt > Date.now() ? cached.expiresAt : Date.now() + ttlMs
-    };
-  } catch (error) {
-    if (error?.code !== "RESPONSE_TOO_LARGE") throw error;
+  }
+  {
     const shallow = await fetchSharedDatabaseJson(
       `${endpoint}?shallow=true`, timeoutMs, ttlMs, parentSignal, priority
     );
