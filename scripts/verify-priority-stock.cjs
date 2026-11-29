@@ -17,7 +17,9 @@ function seedDemand(store, service, count, now = Date.now()) {
 function state(f) { return vm.runInContext("JSON.parse(JSON.stringify(priorityStockState))", f.context); }
 
 async function setup() {
-  const f = fixture({ env: { PRIORITY_STOCK_TARGET: "8", PRIORITY_STOCK_WORKERS: "2" } });
+  const f = fixture({ env: {
+    PRIORITY_STOCK_TARGET: "8", PRIORITY_STOCK_WORKERS: "2", PRIORITY_STOCK_SERVICE_COUNT: "10"
+  } });
   await f.context.getRuntimeStore();
   const services = Array.from({ length: 12 }, (_, i) => ({
     id: "service-" + i, name: "service" + i, enabled: true,

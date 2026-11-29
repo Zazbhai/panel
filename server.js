@@ -122,13 +122,13 @@ const numberMappingFailureCooldownMs = readPositiveIntegerEnv(
 );
 const numberPoolDatabaseConcurrency = readPositiveIntegerEnv("NUMBER_POOL_DATABASE_CONCURRENCY", 2, 1, 8);
 const priorityStockDatabaseConcurrency = readPositiveIntegerEnv(
-  "PRIORITY_STOCK_DATABASE_CONCURRENCY", 8, 1, 16
+  "PRIORITY_STOCK_DATABASE_CONCURRENCY", 16, 1, 16
 );
 const priorityStockDatabaseLimit = readPositiveIntegerEnv(
-  "PRIORITY_STOCK_DATABASE_LIMIT", 512, 8, 512
+  "PRIORITY_STOCK_DATABASE_LIMIT", 512, 8, 4096
 );
 const priorityStockScanCandidates = readPositiveIntegerEnv(
-  "PRIORITY_STOCK_SCAN_CANDIDATES", 256, 32, 2000
+  "PRIORITY_STOCK_SCAN_CANDIDATES", 8000, 32, 10000
 );
 const numberMappingDeviceConcurrency = readPositiveIntegerEnv(
   "NUMBER_MAPPING_DEVICE_CONCURRENCY",
@@ -152,10 +152,11 @@ const requestedNumberPoolServices = new Set();
 const numberPoolRefillCooldownMs = readPositiveIntegerEnv("NUMBER_POOL_REFILL_COOLDOWN_MS", 1000, 250, 30000);
 const numberPoolEmptyCooldownMs = readPositiveIntegerEnv("NUMBER_POOL_EMPTY_COOLDOWN_MS", 5000, 1000, 60000);
 const numberPoolWarmupIntervalMs = readPositiveIntegerEnv("NUMBER_POOL_WARMUP_INTERVAL_MS", 10000, 1000, 60000);
-const priorityStockWorkerCount = readPositiveIntegerEnv("PRIORITY_STOCK_WORKERS", 10, 1, 10);
-const priorityStockTarget = readPositiveIntegerEnv("PRIORITY_STOCK_TARGET", 2000, 1, 5000);
+const priorityStockWorkerCount = readPositiveIntegerEnv("PRIORITY_STOCK_WORKERS", 10, 1, 16);
+const priorityStockServiceCount = readPositiveIntegerEnv("PRIORITY_STOCK_SERVICE_COUNT", 3, 1, 10);
+const priorityStockTarget = readPositiveIntegerEnv("PRIORITY_STOCK_TARGET", 8000, 1, 10000);
 const priorityStockIntervalMs = readPositiveIntegerEnv("PRIORITY_STOCK_INTERVAL_MS", 5000, 1000, 60000);
-const priorityStockJobTimeoutMs = readPositiveIntegerEnv("PRIORITY_STOCK_JOB_TIMEOUT_MS", 120000, 1000, 300000);
+const priorityStockJobTimeoutMs = readPositiveIntegerEnv("PRIORITY_STOCK_JOB_TIMEOUT_MS", 300000, 1000, 300000);
 // Keep the public allocation SLA bounded even when a request lands during
 // stock discovery or SQLite contention. Safe warm claims return well below
 // this limit; anything that cannot be claimed quickly returns NO_NUMBERS.
@@ -1778,14 +1779,14 @@ async function runPriorityStockWorkers() {
         service.enabled === true && getEnabledTemplates(service).length > 0)
         .map((service) => normalizeServiceName(service.name).toLowerCase());
       ranked = await waitForAbortable(store.call("topOrderedServices", {
-        services: enabled, since: Date.now() - 86400000, limit: 10
+        services: enabled, since: Date.now() - 86400000, limit: priorityStockServiceCount
       }), rankController.signal);
       priorityServiceRankCache = { services: ranked, expiresAt: Date.now() + 60000 };
       priorityStockServices.clear();
       for (const item of ranked) priorityStockServices.add(item.service);
     } else ranked = priorityServiceRankCache.services;
   } finally { clearTimeout(rankTimeout); }
-  const services = ranked.map((item) => ({
+  const services = ranked.slice(0, priorityStockServiceCount).map((item) => ({
     service: item.service, orders: item.orders, target: priorityStockTarget,
     ready: null, status: "queued"
   }));

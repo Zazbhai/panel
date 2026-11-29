@@ -479,7 +479,7 @@ class RuntimeStore {
       + "AND NOT EXISTS(SELECT 1 FROM service_locks l WHERE l.service=? AND l.number=n.number) "
       + "AND NOT EXISTS(SELECT 1 FROM leases r WHERE r.number=n.number AND r.expires_at>?) LIMIT ?)")
       .get(now - onlineTtl, now - mappingTtl, now - onlineTtl, JSON.stringify(databases),
-        service, cycle, service, now, Math.min(5000, Math.max(1, limit))).n;
+        service, cycle, service, now, Math.min(10000, Math.max(1, limit))).n;
   }
   serviceStockDiagnostics({ service, databases = null, now = Date.now(), onlineTtl = 30000,
     mappingTtl = 86400000 }) {
