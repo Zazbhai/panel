@@ -38,8 +38,8 @@ function configureService(f) {
       NUMBER_BACKGROUND_DATABASE_TIMEOUT_MS: "10000",
       NUMBER_MAPPING_PREFETCH_RATE_PER_MINUTE: "1000"
     } });
-    assert.equal(vm.runInContext("numberMappingPrefetchConcurrency", f.context), 167,
-      "The 1,000-databases-per-minute target should size the pool for the configured timeout");
+    assert.equal(vm.runInContext("numberMappingPrefetchConcurrency", f.context), 64,
+      "The 1,000-databases-per-minute target should use a bounded worker pool sized for real throughput");
     const bounded = serverFixture({ env: {
       MAX_CONCURRENT_DATABASE_READS: "16",
       FOREGROUND_DATABASE_READ_RESERVE: "4",
@@ -143,6 +143,23 @@ function configureService(f) {
       releaseSlow();
       await preparation;
     }
+  }
+  {
+    const f = serverFixture();
+    const databases = [
+      "https://available-a.firebaseio.com",
+      "https://overloaded.firebaseio.com",
+      "https://available-b.firebaseio.com"
+    ];
+    f.setRotation({ initialized: true, databaseUrls: databases, serviceUsage: {}, orders: [] });
+    await f.context.getRuntimeStore();
+    f.context.readRotationMetadata = async () => ({ databaseUrls: databases });
+    f.fetch = async (url) => url.startsWith(databases[1])
+      ? { ok: false, status: 503, headers: { get: () => null } }
+      : { ok: true, status: 200, json: async () => ({}) };
+    await f.context.prefetchAllNumberMappings();
+    assert.deepEqual(f.runtime.metadata().databaseUrls, [databases[0], databases[2], databases[1]],
+      "Databases returning HTTP 503 should be retained but moved to the end of rotation");
   }
   {
     const f = serverFixture();
@@ -664,11 +681,8 @@ function configureService(f) {
       return { ok: true, status: 200, json: async () => ({}) };
     };
     await f.context.readActiveNumbers(database);
-    assert.equal(f.runtime.candidates({ service: "fixture", databases: [database] }).length, 0,
-      "An empty online snapshot must invalidate previously online inventory");
-    const order = await f.context.findAvailableActiveNumber("fixture", null, null,
-      Date.now() + 4500, { cachedOnly: true });
-    assert.equal(order, null, "A device missing from the latest snapshot cannot use the fast claim path");
+    assert.equal(f.runtime.candidates({ service: "fixture", databases: [database] }).length, 1,
+      "An empty clients snapshot must preserve the last known status instead of taking saved stock offline");
   }
   {
     const f = await inventoryFixture(1, 0);

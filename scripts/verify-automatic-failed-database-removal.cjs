@@ -27,5 +27,16 @@ const serverFixture = require("./server-fixture.cjs");
   assert.deepEqual(onlyDatabase.runtime.metadata().databaseUrls, [databases[0]],
     "Automatic removal must always leave at least one database in rotation");
 
+  const transient = serverFixture();
+  transient.setRotation({ initialized: true, databaseUrls: databases, serviceUsage: {}, orders: [] });
+  await transient.context.getRuntimeStore();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const error = Object.assign(new Error("Firebase capacity temporarily unavailable"), { status: 503 });
+    transient.context.noteInventoryFailure(databases[0], error);
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(transient.runtime.metadata().databaseUrls, databases,
+    "HTTP 503 capacity failures must not automatically remove a database");
+
   console.log("PASS: three consecutive inventory failures remove rotation URLs automatically while preserving mappings and the final URL.");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

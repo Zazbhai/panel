@@ -108,7 +108,8 @@ const numberMappingPrefetchRatePerMinute = readPositiveIntegerEnv(
 );
 const defaultNumberMappingPrefetchConcurrency = Math.min(
   backgroundDatabaseReadLimit,
-  Math.max(32, Math.ceil(numberMappingPrefetchRatePerMinute
+  64,
+  Math.max(8, Math.ceil(numberMappingPrefetchRatePerMinute
     * numberBackgroundDatabaseTimeoutMs / 60000))
 );
 const numberMappingPrefetchConcurrency = readPositiveIntegerEnv(
@@ -1518,6 +1519,7 @@ async function prefetchAllNumberMappings() {
   numberMappingPrefetchState.completed = databases.length - pendingDatabases.length;
   let refreshedMappingCount = 0;
   const failedDatabases = new Set();
+  const unavailable503Databases = new Set();
   const pendingSet = new Set(pendingDatabases);
   const discoveryQueue = databases.filter((database) => !pendingSet.has(database))
     .map((database) => ({ database, snapshot: null }));
@@ -1583,6 +1585,7 @@ async function prefetchAllNumberMappings() {
     } catch (error) {
       if (runController.signal.aborted) throw error;
       discoveryFailures += 1;
+      if (Number(error?.status) === 503) unavailable503Databases.add(database);
       noteInventoryFailure(database, error);
       if (!failedDatabases.has(database)) {
         failedDatabases.add(database);
@@ -1640,7 +1643,11 @@ async function prefetchAllNumberMappings() {
           ? await waitForAbortable(store.call("refreshDatabaseInventory", {
             database, onlineDeviceIds: [...onlineIds], now: checkedAt, preserveOnEmpty: true
           }), taskController.signal)
-          : (await waitForAbortable(store.call("markOnlineBatch", Object.entries(clients).map(([deviceId, client]) => ({
+          : Object.keys(clients).length === 0
+            ? await waitForAbortable(store.call("refreshDatabaseInventory", {
+              database, onlineDeviceIds: [], now: checkedAt, preserveOnEmpty: true
+            }), taskController.signal)
+            : (await waitForAbortable(store.call("markOnlineBatch", Object.entries(clients).map(([deviceId, client]) => ({
             database, deviceId, online: isClientOnlineByDefault(client), now: checkedAt
           }))), taskController.signal),
             await waitForAbortable(store.call("recordDatabaseCheck", { database, now: checkedAt }), taskController.signal), 0);
@@ -1652,9 +1659,12 @@ async function prefetchAllNumberMappings() {
         if (runController.signal.aborted) throw error;
         failed = true;
         failedDatabases.add(database);
+        if (Number(error?.status) === 503) unavailable503Databases.add(database);
         numberMappingPrefetchState.discoveryCompleted += 1;
         noteInventoryFailure(database, error);
-        const reason = error?.status ? `HTTP ${error.status}` : error?.code || error?.name || "request failed";
+        const reason = error?.code === "DATABASE_READ_CAPACITY"
+          ? "LOCAL_READ_CAPACITY"
+          : error?.status ? `HTTP ${error.status}` : error?.code || error?.name || "request failed";
         console.warn(`Inventory status refresh failed for database ${databaseIndex + 1}/${databases.length}: ${reason}`);
       } finally {
         clearTimeout(taskTimeout);
@@ -1678,6 +1688,20 @@ async function prefetchAllNumberMappings() {
   numberMappingPrefetchState.status = numberMappingPrefetchState.failed || discoveryFailures ? "partial" : "complete";
   numberMappingPrefetchState.completedAt = Date.now();
   await publishNumberMappingProgress(true);
+  if (unavailable503Databases.size) {
+    await withRotationLock(async () => {
+      const state = await readRotationMetadata();
+      const deferred = new Set(unavailable503Databases);
+      const reordered = [
+        ...state.databaseUrls.filter((database) => !deferred.has(database)),
+        ...state.databaseUrls.filter((database) => deferred.has(database))
+      ];
+      if (reordered.join("\n") !== state.databaseUrls.join("\n")) {
+        state.databaseUrls = reordered;
+        await saveRotationMetadata(state);
+      }
+    });
+  }
 }
 
 function startNumberMappingPrefetch() {
@@ -1703,11 +1727,15 @@ function startNumberMappingPrefetch() {
   return numberMappingPrefetchPromise;
 }
 
-function noteInventoryFailure(database) {
+function noteInventoryFailure(database, error = null) {
   const previous = inventoryFailureBackoff.get(database);
   const attempts = Math.min(6, (previous?.attempts || 0) + 1);
   const cooldownMs = Math.min(numberMappingFailureCooldownMs, 30000 * (2 ** (attempts - 1)));
   inventoryFailureBackoff.set(database, { attempts, retryAt: Date.now() + cooldownMs });
+  // HTTP 503 is a transient capacity signal, not evidence that this database
+  // is permanently broken. Keep it deferred at the bottom and retry after the
+  // cooldown instead of removing a large batch during a shared outage.
+  if (Number(error?.status) === 503) return;
   if (attempts >= automaticRotationRemovalThreshold) {
     automaticRotationRemovalQueue.add(database);
     void flushAutomaticRotationRemovalQueue();
@@ -1807,7 +1835,11 @@ function startManualInventoryCheck() {
             : rememberPartialActiveClientIds(database, snapshot.clients, snapshot.expiresAt);
           if (snapshot.complete) {
             await store.call("refreshDatabaseInventory", {
-              database, onlineDeviceIds: [...onlineIds], now
+              database, onlineDeviceIds: [...onlineIds], now, preserveOnEmpty: true
+            });
+          } else if (Object.keys(snapshot.clients).length === 0) {
+            await store.call("refreshDatabaseInventory", {
+              database, onlineDeviceIds: [], now, preserveOnEmpty: true
             });
           } else {
             await store.call("markOnlineBatch", Object.entries(snapshot.clients).map(([deviceId, client]) => ({
@@ -1820,7 +1852,7 @@ function startManualInventoryCheck() {
           const reason = inventoryCheckFailureReason(error);
           manualInventoryCheckState.failures.push({ database, reason, checkedAt: Date.now() });
           manualInventoryCheckState.failed += 1;
-          noteInventoryFailure(database);
+          noteInventoryFailure(database, error);
           console.warn("Manual inventory status check failed for " + database + ": " + reason);
         } finally {
           manualInventoryCheckState.completed += 1;
@@ -1992,9 +2024,13 @@ async function withDatabaseReadSlot(operation, signal = null, priority = 0) {
   if (activeDatabaseReads >= maximumConcurrentDatabaseReads
     || (priority > 0 && activeDatabaseReads >= backgroundDatabaseReadLimit)
     || queuedDatabaseReads.length > 0) {
-    if (queuedDatabaseReads.length >= 2048) {
+    // Background inventory work must wait for capacity rather than turning a
+    // shared local queue limit into a false HTTP 503 for every database in the
+    // sweep. Foreground requests still fail fast when the queue is saturated.
+    if (queuedDatabaseReads.length >= 2048 && priority === 0) {
       const error = new Error("Firebase request capacity is full.");
       error.status = 503;
+      error.code = "DATABASE_READ_CAPACITY";
       error.retryAfterMs = 1000;
       throw error;
     }
@@ -2540,7 +2576,13 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
   const activeIds = new Set(activeClients.map(([id]) => id));
   if (clientSnapshot.complete) {
     await store.call("markDatabaseOnline", {
-      database, onlineDeviceIds: [...activeIds], now: snapshotCheckedAt, preserveOnEmpty: preserveEmptySnapshot
+      database, onlineDeviceIds: [...activeIds], now: snapshotCheckedAt,
+      preserveOnEmpty: preserveEmptySnapshot || Object.keys(clients).length === 0
+    });
+    activeClientsSnapshotFreshUntil.set(database, snapshotExpiresAt);
+  } else if (Object.keys(clients).length === 0) {
+    await store.call("refreshDatabaseInventory", {
+      database, onlineDeviceIds: [], now: snapshotCheckedAt, preserveOnEmpty: true
     });
     activeClientsSnapshotFreshUntil.set(database, snapshotExpiresAt);
   } else {
