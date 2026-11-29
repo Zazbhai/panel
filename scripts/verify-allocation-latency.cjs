@@ -4,6 +4,7 @@
 // the production rotation, service configuration, credentials, or Firebase.
 const assert = require("node:assert/strict");
 const { performance } = require("node:perf_hooks");
+const vm = require("node:vm");
 const serverFixture = require("./server-fixture.cjs");
 
 const database = "https://fixture.firebaseio.com";
@@ -220,6 +221,33 @@ function configureService(f) {
       "Startup warming should stay bounded to the configured service batch");
     assert(warmed.every((name) => names.includes(name)));
     assert.equal(warmed.length, 8);
+  }
+  {
+    const f = serverFixture();
+    const databases = ["https://cooling.firebaseio.com", "https://healthy.firebaseio.com"];
+    await f.context.getRuntimeStore();
+    f.context.readRotationMetadata = async () => ({ databaseUrls: databases });
+    f.context.readConfiguredServices = async () => ({ services: [{
+      name: "fixture", enabled: true, template: "code [OTP]"
+    }] });
+    f.context.refillNumberPool = async () => 1;
+    vm.runInContext(`
+      numberMappingPrefetchPromise = new Promise(() => {});
+      slowDatabases.set(${JSON.stringify(databases[0])}, { expiresAt: Date.now() + 30000 });
+    `, f.context);
+    await f.context.warmNumberPools();
+    const checked = [];
+    f.context.readActiveNumbers = async (database) => {
+      checked.push(database);
+      return { numbers: database === databases[0] ? [{
+        database, deviceId: "device", number: "9000000011"
+      }] : [], messageReadFailures: 0 };
+    };
+    await f.context.readActiveNumberInventories("fixture", {
+      databaseUrls: databases, serviceUsage: {}, orders: []
+    }, 2, null, null, true, false, 1, 1);
+    assert.deepEqual(checked, databases.slice().reverse(),
+      "Background refill should scan healthy databases first, then continue into temporarily slow databases");
   }
   {
     const f = serverFixture();

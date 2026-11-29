@@ -120,15 +120,15 @@ const numberMappingDiscoveryTaskTimeoutMs = readPositiveIntegerEnv(
 const numberMappingFailureCooldownMs = readPositiveIntegerEnv(
   "NUMBER_MAPPING_FAILURE_COOLDOWN_MS", 300000, 30000, 3600000
 );
-const numberPoolDatabaseConcurrency = readPositiveIntegerEnv("NUMBER_POOL_DATABASE_CONCURRENCY", 2, 1, 8);
+const numberPoolDatabaseConcurrency = readPositiveIntegerEnv("NUMBER_POOL_DATABASE_CONCURRENCY", 16, 1, 32);
 const priorityStockDatabaseConcurrency = readPositiveIntegerEnv(
-  "PRIORITY_STOCK_DATABASE_CONCURRENCY", 16, 1, 16
+  "PRIORITY_STOCK_DATABASE_CONCURRENCY", 32, 1, 32
 );
 const priorityStockDatabaseLimit = readPositiveIntegerEnv(
-  "PRIORITY_STOCK_DATABASE_LIMIT", 512, 8, 4096
+  "PRIORITY_STOCK_DATABASE_LIMIT", 1024, 8, 4096
 );
 const priorityStockScanCandidates = readPositiveIntegerEnv(
-  "PRIORITY_STOCK_SCAN_CANDIDATES", 8000, 32, 10000
+  "PRIORITY_STOCK_SCAN_CANDIDATES", 10000, 32, 10000
 );
 const numberMappingDeviceConcurrency = readPositiveIntegerEnv(
   "NUMBER_MAPPING_DEVICE_CONCURRENCY",
@@ -140,12 +140,13 @@ const slowDatabaseCooldownMs = 30000;
 const recentOrdersCacheTtlMs = 3000;
 const servicesCacheTtlMs = 5000;
 const rotationStateCacheTtlMs = 250;
-const numberPoolSize = readPositiveIntegerEnv("NUMBER_POOL_SIZE", 2000, 1, 5000);
+const numberPoolSize = readPositiveIntegerEnv("NUMBER_POOL_SIZE", 5000, 1, 5000);
 const numberPoolWorkerCount = readPositiveIntegerEnv("NUMBER_POOL_WORKERS", 4, 1, 32);
-const numberReadyQueueSize = readPositiveIntegerEnv("NUMBER_READY_QUEUE_SIZE", 2000, 16, 5000);
+const numberReadyQueueSize = readPositiveIntegerEnv("NUMBER_READY_QUEUE_SIZE", 5000, 16, 5000);
 const numberReadyQueueRefillThreshold = Math.max(1, Math.floor(numberReadyQueueSize / 4));
 const numberPoolClaimCandidates = readPositiveIntegerEnv("NUMBER_POOL_CLAIM_CANDIDATES", 2000, 32, 4000);
 const numberPoolMaxCandidatePages = readPositiveIntegerEnv("NUMBER_POOL_MAX_CANDIDATE_PAGES", 256, 2, 4096);
+const numberPoolTarget = readPositiveIntegerEnv("NUMBER_POOL_TARGET", 5000, 1, 5000);
 const numberPoolRefillThreshold = Math.max(1, Math.floor(numberPoolSize / 4));
 const numberPoolWarmServices = readPositiveIntegerEnv("NUMBER_POOL_WARM_SERVICES", 8, 0, 128);
 const requestedNumberPoolServices = new Set();
@@ -1814,9 +1815,6 @@ function monitorNumberMappingPrefetch() {
 
 async function warmNumberPools() {
   if (numberPoolWarmServices === 0) return;
-  // Let the all-database mapping sweep finish first. Running service scans
-  // against the same Firebase projects at startup starves customer reads.
-  if (numberMappingPrefetchPromise) await numberMappingPrefetchPromise;
   const [configured, rotationState] = await Promise.all([
     readConfiguredServices(),
     readRotationMetadata()
@@ -2811,14 +2809,18 @@ async function readActiveNumberInventories(service, rotationState, requiredCandi
     && !unavailableReservations.has(candidate.number);
   const now = Date.now();
   const healthyUrls = orderedUrls.filter((database) => (slowDatabases.get(database)?.expiresAt || 0) <= now);
-  const scanUrls = healthyUrls.length
-    ? healthyUrls
-    : orderedUrls.slice().sort((left, right) =>
-      (slowDatabases.get(left)?.expiresAt || 0) - (slowDatabases.get(right)?.expiresAt || 0)).slice(0, 1);
+  const coolingUrls = orderedUrls.filter((database) => (slowDatabases.get(database)?.expiresAt || 0) > now)
+    .sort((left, right) => (slowDatabases.get(left)?.expiresAt || 0) - (slowDatabases.get(right)?.expiresAt || 0));
+  // Background stock scans must keep trying the full bounded scan window.
+  // Skipping every temporarily slow URL whenever one healthy URL exists can
+  // make a refill stop after checking only a small slice of rotation.
+  const scanGroups = background
+    ? [healthyUrls, coolingUrls].filter((group) => group.length)
+    : [healthyUrls.length ? healthyUrls : coolingUrls.slice(0, 1)].filter((group) => group.length);
   const inventories = [];
   const discoveryStore = background ? await getRuntimeStore() : null;
   const failures = [];
-  let complete = scanUrls.length === orderedUrls.length;
+  let complete = !background && scanGroups[0]?.length === orderedUrls.length;
   let stoppedEarly = false;
   const controller = new AbortController();
   const abortForParent = () => controller.abort();
@@ -2826,9 +2828,10 @@ async function readActiveNumberInventories(service, rotationState, requiredCandi
     if (parentSignal.aborted) controller.abort();
     else parentSignal.addEventListener("abort", abortForParent, { once: true });
   }
-  let nextIndex = 0;
   let foundAvailable = false;
   let availableCandidateCount = 0;
+  let scanUrls = [];
+  let nextIndex = 0;
   const scanDatabase = async () => {
     while (!controller.signal.aborted) {
       const index = nextIndex++;
@@ -2870,10 +2873,19 @@ async function readActiveNumberInventories(service, rotationState, requiredCandi
       }
     }
   };
-  await Promise.all(Array.from(
-    { length: Math.min(requiredCandidates > 1 ? databaseConcurrency : databasePingConcurrency, scanUrls.length) },
-    scanDatabase
-  ));
+  for (const group of scanGroups) {
+    scanUrls = group;
+    nextIndex = 0;
+    await Promise.all(Array.from(
+      { length: Math.min(requiredCandidates > 1 ? databaseConcurrency : databasePingConcurrency, scanUrls.length) },
+      scanDatabase
+    ));
+    if (foundAvailable) break;
+  }
+  if (background && !foundAvailable && scanGroups.length > 0
+    && scanGroups.reduce((sum, group) => sum + group.length, 0) === orderedUrls.length) {
+    complete = true;
+  }
   if (parentSignal) parentSignal.removeEventListener("abort", abortForParent);
   throwIfAborted(parentSignal);
   if (foundAvailable) complete = false;
@@ -2972,7 +2984,7 @@ async function fillNumberPool(service, parentSignal = null, preparation = {}) {
   const call = (method, ...args) => waitForAbortable(store.call(method, ...args), parentSignal);
   const { databaseUrls } = await call("metadata");
   if (!databaseUrls.length) return 0;
-  const target = preparation.target || numberPoolRefillThreshold;
+  const target = preparation.target || numberPoolTarget;
   const options = { service, databases: databaseUrls, limit: target,
     onlineTtl: activeClientsCacheTtlMs, freshOnly: true };
   const readyCountForService = () => preparation.priority
@@ -3099,7 +3111,7 @@ function refillNumberPool(service, parentSignal = null, preparation = {}) {
   parentSignal?.addEventListener("abort", abort, { once: true });
   if (parentSignal?.aborted) abort();
   const timeout = setTimeout(abort, priorityStockJobTimeoutMs);
-  const target = preparation.target || numberPoolRefillThreshold;
+  const target = preparation.target || numberPoolTarget;
   const refill = new Promise((resolve) => setImmediate(resolve))
     .then(() => waitForAbortable(fillNumberPool(key, controller.signal, preparation), controller.signal))
     .then((result) => {
