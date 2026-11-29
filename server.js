@@ -2343,7 +2343,7 @@ async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSign
   const endpoint = `${database}/clients.json`;
   if (options.preferShallow !== true) {
     try {
-      const clients = await fetchSharedDatabaseJson(endpoint, timeoutMs, ttlMs, parentSignal, priority);
+      const clients = await fetchInventoryJson(endpoint, timeoutMs, ttlMs, parentSignal, priority);
       if (!clients || typeof clients !== "object" || Array.isArray(clients)) {
         throw new Error("Firebase returned an invalid clients list.");
       }
@@ -2361,7 +2361,7 @@ async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSign
     }
   }
   {
-    const shallow = await fetchSharedDatabaseJson(
+    const shallow = await fetchInventoryJson(
       `${endpoint}?shallow=true`, timeoutMs, ttlMs, parentSignal, priority
     );
     if (!shallow || typeof shallow !== "object" || Array.isArray(shallow)) {
@@ -2385,7 +2385,7 @@ async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSign
         throwIfAborted(parentSignal);
         const deviceId = idsToRead[next++];
         try {
-          const client = await fetchSharedDatabaseJson(
+          const client = await fetchInventoryJson(
             `${database}/clients/${encodeURIComponent(deviceId)}.json`,
             timeoutMs, ttlMs, parentSignal, priority
           );
@@ -2559,6 +2559,20 @@ function rememberPartialActiveClientIds(database, clients, expiresAt) {
     activeClientOnlineIds.delete(activeClientOnlineIds.keys().next().value);
   }
   return onlineIds;
+}
+
+async function fetchInventoryJson(endpoint, timeoutMs, ttlMs, parentSignal = null, priority = 0) {
+  if (priority <= 0) return fetchSharedDatabaseJson(endpoint, timeoutMs, ttlMs, parentSignal, priority);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fetchSharedDatabaseJson(endpoint, timeoutMs, ttlMs, parentSignal, priority);
+    } catch (error) {
+      if (Number(error?.status) !== 503 || attempt >= 1) throw error;
+      sharedDatabaseJsonErrors.delete(endpoint);
+      const delayMs = 500 + randomInt(2000);
+      await waitForAbortable(new Promise((resolve) => setTimeout(resolve, delayMs)), parentSignal);
+    }
+  }
 }
 
 async function readActiveNumbers(database, isAvailable = () => true, parentSignal = null, requiredCandidates = 1, excludedNumbers = null, scanAll = false, onDiscover = null, readPriority = scanAll ? 1 : 0, preserveEmptySnapshot = false, messageReadBudget = null, snapshotOverride = null) {

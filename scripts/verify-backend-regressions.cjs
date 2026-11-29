@@ -879,12 +879,14 @@ function completedOrder() {
       throw new Error("Unexpected Firebase URL: " + url);
     };
     const snapshot = await f.context.fetchActiveClientsSnapshot(
-      "https://fixture.firebaseio.com", 10000, 30000, null, 0,
+      "https://fixture.firebaseio.com", 10000, 30000, null, 1,
       { deviceIds: ["saved-device"] }
     );
     assert.equal(snapshot.clients["saved-device"]?.mobNo, "919508223683",
       "A 503 on the full clients tree should fall back to saved client records via shallow index");
     assert(urls.includes("https://fixture.firebaseio.com/clients.json?shallow=true"));
+    assert(urls.filter((url) => url === "https://fixture.firebaseio.com/clients.json").length >= 2,
+      "A background HTTP 503 should receive one fresh retry after the shared error cache is cleared");
   }
   {
     const f = serverFixture();
