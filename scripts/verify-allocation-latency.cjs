@@ -48,6 +48,18 @@ function configureService(f) {
     } });
     assert.equal(vm.runInContext("numberMappingPrefetchConcurrency", bounded.context), 12,
       "Inventory concurrency must never consume the foreground read reserve");
+    const highCapacity = serverFixture({ env: {
+      MAX_CONCURRENT_DATABASE_READS: "1064",
+      FOREGROUND_DATABASE_READ_RESERVE: "64",
+      NUMBER_MAPPING_PREFETCH_CONCURRENCY: "1000",
+      NUMBER_POOL_DATABASE_CONCURRENCY: "1000",
+      PRIORITY_STOCK_DATABASE_CONCURRENCY: "1000"
+    } });
+    assert.equal(vm.runInContext("backgroundDatabaseReadLimit", highCapacity.context), 1000);
+    assert.equal(vm.runInContext("numberMappingPrefetchConcurrency", highCapacity.context), 1000,
+      "Explicit inventory settings should allow 1,000 simultaneous database status checks");
+    assert.equal(vm.runInContext("numberPoolDatabaseConcurrency", highCapacity.context), 1000);
+    assert.equal(vm.runInContext("priorityStockDatabaseConcurrency", highCapacity.context), 1000);
   }
   {
     const f = serverFixture();

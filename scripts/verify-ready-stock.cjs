@@ -143,6 +143,28 @@ async function manualFreshStockCheck() {
     "Freshly checked mappings should be available to stock counts");
 }
 
+async function manualFreshStockChecksEveryConfiguredDatabase() {
+  const f = fixture();
+  await f.context.getRuntimeStore();
+  const databases = [
+    "https://fresh-a.firebaseio.com",
+    "https://fresh-b.firebaseio.com"
+  ];
+  f.runtime.setMetadata({ initialized: true, databaseUrls: databases, orders: [], serviceUsage: {} });
+  const checked = [];
+  f.fetch = async (url) => {
+    checked.push(url);
+    return { ok: true, json: async () => ({}) };
+  };
+  await f.request("/api/stocks/check", { method: "POST", admin: true });
+  await vm.runInContext("manualInventoryCheckPromise", f.context);
+  const report = JSON.parse((await f.request("/api/stocks/check", { admin: true })).body);
+  assert.equal(report.total, databases.length, "A fresh check must include every configured database");
+  assert.equal(report.completed, databases.length, "A fresh check must finish every configured database");
+  assert.deepEqual(new Set(checked), new Set(databases.map((database) => `${database}/clients.json`)),
+    "A fresh check must request each configured database even when it was recently checked");
+}
+
 async function readyApi() {
   const f = fixture();
   const store = await f.context.getRuntimeStore();
@@ -466,5 +488,5 @@ async function briefWriteLock() {
 }
 
 (async () => {
-  readyEligibility(); databaseStockBreakdown(); serviceStockDiagnostics(); emptySnapshotSafety(); await briefWriteLock(); await diskBurst(); await stockCache(); await manualFreshStockCheck(); await manualFreshStockFailures(); await bulkDatabaseRegistration(); await readyApi(); await stockUi();
+  readyEligibility(); databaseStockBreakdown(); serviceStockDiagnostics(); emptySnapshotSafety(); await briefWriteLock(); await diskBurst(); await stockCache(); await manualFreshStockCheck(); await manualFreshStockChecksEveryConfiguredDatabase(); await manualFreshStockFailures(); await bulkDatabaseRegistration(); await readyApi(); await stockUi();
 })().catch((error) => { console.error(error); process.exitCode = 1; });

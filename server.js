@@ -89,7 +89,7 @@ const maximumProviderResponseBytes = 1024 * 1024;
 const maximumSharedDatabaseJsonEntryBytes = 1024 * 1024;
 const maximumSharedDatabaseJsonCacheBytes = 8 * 1024 * 1024;
 const sharedDatabaseJsonCacheLimit = 256;
-const maximumConcurrentDatabaseReads = readPositiveIntegerEnv("MAX_CONCURRENT_DATABASE_READS", 32, 1, 1000);
+const maximumConcurrentDatabaseReads = readPositiveIntegerEnv("MAX_CONCURRENT_DATABASE_READS", 32, 1, 2048);
 // Reserve enough shared Firebase capacity for live allocation and OTP polling
 // while a discovery sweep fans out across the database rotation.
 const defaultForegroundDatabaseReadReserve = Math.min(64, Math.max(2, Math.ceil(maximumConcurrentDatabaseReads * 0.25)));
@@ -114,7 +114,7 @@ const defaultNumberMappingPrefetchConcurrency = Math.min(
 );
 const numberMappingPrefetchConcurrency = readPositiveIntegerEnv(
   "NUMBER_MAPPING_PREFETCH_CONCURRENCY", defaultNumberMappingPrefetchConcurrency,
-  1, backgroundDatabaseReadLimit
+  1, Math.min(1000, backgroundDatabaseReadLimit)
 );
 const numberMappingPrefetchIntervalMs = readPositiveIntegerEnv("NUMBER_MAPPING_PREFETCH_INTERVAL_MS", 15000, 5000, 300000);
 const numberMappingPrefetchTaskTimeoutMs = readPositiveIntegerEnv(
@@ -132,9 +132,9 @@ const numberMappingDiscoveryTaskTimeoutMs = readPositiveIntegerEnv(
 const numberMappingFailureCooldownMs = readPositiveIntegerEnv(
   "NUMBER_MAPPING_FAILURE_COOLDOWN_MS", 300000, 30000, 3600000
 );
-const numberPoolDatabaseConcurrency = readPositiveIntegerEnv("NUMBER_POOL_DATABASE_CONCURRENCY", 16, 1, 32);
+const numberPoolDatabaseConcurrency = readPositiveIntegerEnv("NUMBER_POOL_DATABASE_CONCURRENCY", 16, 1, 1000);
 const priorityStockDatabaseConcurrency = readPositiveIntegerEnv(
-  "PRIORITY_STOCK_DATABASE_CONCURRENCY", 32, 1, 32
+  "PRIORITY_STOCK_DATABASE_CONCURRENCY", 32, 1, 1000
 );
 const priorityStockDatabaseLimit = readPositiveIntegerEnv(
   "PRIORITY_STOCK_DATABASE_LIMIT", 1024, 8, 4096
@@ -1227,6 +1227,14 @@ function getLatestCarrierNumber(messages) {
 
 async function initializeOrderExpirationTimers() {
   await (await getRuntimeStore()).call("expire");
+  const inventoryLeader = await acquireInventoryWorkerLock();
+  if (inventoryLeader) {
+    // Start inventory work as soon as the shared leader lock is acquired. These
+    // independent workers must not wait for optional webhook initialization.
+    void startPriorityStockWorkers();
+    void startNumberMappingPrefetch();
+    void startNumberPoolWarmup();
+  }
   if (!otpWebhookEnabled) {
     console.log("OTP webhook worker disabled by OTP_WEBHOOK_ENABLED; OTPs will be checked only on getStatus requests.");
   } else if (!otpWebhookUrl || !otpWebhookSecret) {
@@ -1235,23 +1243,21 @@ async function initializeOrderExpirationTimers() {
     await startOtpWebhookWorker();
   }
   // Expiry is indexed and checked at claim/read time; no per-order timers or JSON rewrites.
-  if (!await acquireInventoryWorkerLock()) return;
-  setTimeout(startPriorityStockWorkers, 800).unref();
-  if (!priorityStockTimer) {
+  if (inventoryLeader && !priorityStockTimer) {
     priorityStockTimer = setInterval(startPriorityStockWorkers, priorityStockIntervalMs);
     priorityStockTimer.unref();
   }
-  setTimeout(startNumberMappingPrefetch, 1000).unref();
-  const mappingRefreshTimer = setInterval(startNumberMappingPrefetch, numberMappingPrefetchIntervalMs);
-  mappingRefreshTimer.unref();
-  if (!numberMappingPrefetchWatchdogTimer) {
+  if (inventoryLeader) {
+    const mappingRefreshTimer = setInterval(startNumberMappingPrefetch, numberMappingPrefetchIntervalMs);
+    mappingRefreshTimer.unref();
+  }
+  if (inventoryLeader && !numberMappingPrefetchWatchdogTimer) {
     numberMappingPrefetchWatchdogTimer = setInterval(
       monitorNumberMappingPrefetch, Math.min(10000, Math.max(1000, Math.floor(numberMappingPrefetchWatchdogMs / 3)))
     );
     numberMappingPrefetchWatchdogTimer.unref();
   }
-  setTimeout(startNumberPoolWarmup, 1200).unref();
-  if (!numberPoolWarmupTimer) {
+  if (inventoryLeader && !numberPoolWarmupTimer) {
     numberPoolWarmupTimer = setInterval(startNumberPoolWarmup, numberPoolWarmupIntervalMs);
     numberPoolWarmupTimer.unref();
   }
@@ -1485,9 +1491,8 @@ async function prefetchAllNumberMappings() {
   const rotation = await waitForAbortable(readRotationMetadata(), runController.signal);
   const databases = [...rotation.databaseUrls];
   const store = await waitForAbortable(getRuntimeStore(), runController.signal);
-  const [ordered, checkTimes, progress] = await Promise.all([
+  const [ordered, progress] = await Promise.all([
     waitForAbortable(store.call("databaseInventoryOrder", { databases }), runController.signal),
-    waitForAbortable(store.call("databaseCheckTimes", { databases }), runController.signal),
     waitForAbortable(store.call("inventoryProgress", { databases }), runController.signal)
   ]);
   const orderRank = new Map(ordered.map((item, index) => [item.database, index]));
@@ -1509,13 +1514,10 @@ async function prefetchAllNumberMappings() {
   };
   await publishNumberMappingProgress(true);
   if (!databases.length) return;
-  const freshUntil = Date.now() - activeClientsCacheTtlMs;
-  const checkedAtByDatabase = new Map(checkTimes.map((item) => [item.database, item.checkedAt]));
-  // A complete sweep can take longer than one freshness window. Continue from
-  // databases whose durable status is stale instead of rescanning fresh ones.
+  // Keep rotating through every configured database. Freshness determines
+  // allocation eligibility; it must not make the background checker go idle.
   const pendingDatabases = databases.filter((database) =>
-    (checkedAtByDatabase.get(database) || 0) <= freshUntil
-      && (inventoryFailureBackoff.get(database)?.retryAt || 0) <= Date.now());
+    (inventoryFailureBackoff.get(database)?.retryAt || 0) <= Date.now());
   numberMappingPrefetchState.completed = databases.length - pendingDatabases.length;
   let refreshedMappingCount = 0;
   const failedDatabases = new Set();
@@ -1803,11 +1805,10 @@ function startManualInventoryCheck() {
     const store = await getRuntimeStore();
     const metadata = await store.call("metadata");
     const databases = metadata?.databaseUrls || [];
-    const checkTimes = await store.call("databaseCheckTimes", { databases });
-    const checkedAt = new Map(checkTimes.map((item) => [item.database, item.checkedAt]));
-    const cutoff = Date.now() - activeClientsCacheTtlMs;
-    const stale = databases.filter((database) => (checkedAt.get(database) || 0) <= cutoff);
-    if (!stale.length) {
+    // A user-requested fresh check must cover every configured database, even
+    // when its previous status timestamp is still inside the normal TTL.
+    const stale = databases;
+    if (!databases.length) {
       manualInventoryCheckState = {
         status: "complete", total: 0, completed: 0, failed: 0, failures: [], checkedAt: Date.now(),
         removalHandled: false, removed: []
@@ -1827,7 +1828,10 @@ function startManualInventoryCheck() {
         sharedDatabaseJsonErrors.delete(endpoint);
         try {
           const snapshot = await fetchActiveClientsSnapshot(
-            database, numberStatusCheckTimeoutMs, activeClientsCacheTtlMs, null, 1
+            database, numberBackgroundDatabaseTimeoutMs, activeClientsCacheTtlMs, null, 1, {
+              getDeviceIds: async () => (await store.call("mappings", database))
+                .map((item) => item.deviceId)
+            }
           );
           const now = Date.now();
           const onlineIds = snapshot.complete
@@ -4768,11 +4772,11 @@ async function handleRequest(request, response) {
       return;
     }
     if (manualInventoryCheckState.status === "running") {
-      sendJson(response, 409, { error: "Wait for the stale database check to finish.", code: "CHECK_IN_PROGRESS" });
+      sendJson(response, 409, { error: "Wait for the all-database fresh check to finish.", code: "CHECK_IN_PROGRESS" });
       return;
     }
     if (!["complete", "partial"].includes(manualInventoryCheckState.status)) {
-      sendJson(response, 409, { error: "Run a stale database check before removing failed databases.", code: "CHECK_REQUIRED" });
+      sendJson(response, 409, { error: "Run an all-database fresh check before removing failed databases.", code: "CHECK_REQUIRED" });
       return;
     }
     let input;

@@ -391,7 +391,7 @@ pre { max-height: 420px; overflow: auto; padding: 16px; background: var(--soft);
       </div>
       <div class="stock-heading-actions">
         <button class="secondary" id="refreshStock" type="button">Refresh</button>
-        <button id="checkFreshStock" type="button">Check stale stock</button>
+        <button id="checkFreshStock" type="button">Check all databases</button>
       </div>
     </div>
     <section class="panel stock-panel" aria-labelledby="stockHeading">
@@ -415,7 +415,7 @@ pre { max-height: 420px; overflow: auto; padding: 16px; background: var(--soft);
       <p class="status" id="priorityStockStatus" role="status" style="white-space: pre-line">Waiting for service demand.</p>
       <section class="database-stock-section" aria-labelledby="databaseFailureHeading">
         <h3 id="databaseFailureHeading">Fresh check failures</h3>
-        <p class="hint">Failed database URLs and reasons from the latest stale-stock check. Run Check stale stock to collect a new report. The report resets when a new check starts or the server restarts.</p>
+        <p class="hint">Failed database URLs and reasons from the latest all-database fresh check. Run Check all databases to collect a new report. The report resets when a new check starts or the server restarts.</p>
         <div class="database-stock-toolbar">
           <label class="field database-stock-search" for="databaseFailureSearch">Search failures
             <input id="databaseFailureSearch" type="search" autocomplete="off" placeholder="Filter by database URL or reason">

@@ -152,11 +152,11 @@ async function loadManualInventoryCheckStatus() {
     failedDatabasesRemoved = state.status === "running" ? false : state.removalHandled === true;
     renderDatabaseFailures();
     manualInventoryCheckStatus.textContent = state.status === "running"
-      ? `Checking stale database numbers: ${stockNumberFormat.format(state.completed || 0)} of ${stockNumberFormat.format(state.total || 0)} databases checked; ${stockNumberFormat.format(state.failed || 0)} failed.`
+      ? `Checking saved numbers in all databases: ${stockNumberFormat.format(state.completed || 0)} of ${stockNumberFormat.format(state.total || 0)} checked; ${stockNumberFormat.format(state.failed || 0)} failed.`
       : state.status === "partial"
         ? `Fresh checks complete: ${stockNumberFormat.format(state.total || 0)} databases checked; ${stockNumberFormat.format(state.failed || 0)} failed.`
         : state.status === "complete" && state.total > 0
-          ? `Fresh checks complete for ${stockNumberFormat.format(state.total)} stale databases.`
+          ? `Fresh checks complete for ${stockNumberFormat.format(state.total)} databases.`
           : state.status === "failed"
             ? "The fresh database check failed. See server logs."
             : "";
@@ -174,7 +174,7 @@ async function checkFreshStock() {
   if (checkFreshStockButton.disabled) return;
   failedDatabasesRemoved = false;
   checkFreshStockButton.disabled = true;
-  manualInventoryCheckStatus.textContent = "Starting a fresh check of stale databases…";
+  manualInventoryCheckStatus.textContent = "Starting a fresh check of all databases…";
   try {
     const response = await window.dashboardApiFetch("/api/stocks/check", { method: "POST" });
     const state = await response.json();
