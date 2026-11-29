@@ -32,6 +32,24 @@ function configureService(f) {
 
 (async () => {
   {
+    const f = serverFixture({ env: {
+      MAX_CONCURRENT_DATABASE_READS: "256",
+      FOREGROUND_DATABASE_READ_RESERVE: "64",
+      NUMBER_BACKGROUND_DATABASE_TIMEOUT_MS: "10000",
+      NUMBER_MAPPING_PREFETCH_RATE_PER_MINUTE: "1000"
+    } });
+    assert.equal(vm.runInContext("numberMappingPrefetchConcurrency", f.context), 167,
+      "The 1,000-databases-per-minute target should size the pool for the configured timeout");
+    const bounded = serverFixture({ env: {
+      MAX_CONCURRENT_DATABASE_READS: "16",
+      FOREGROUND_DATABASE_READ_RESERVE: "4",
+      NUMBER_BACKGROUND_DATABASE_TIMEOUT_MS: "10000",
+      NUMBER_MAPPING_PREFETCH_RATE_PER_MINUTE: "1000"
+    } });
+    assert.equal(vm.runInContext("numberMappingPrefetchConcurrency", bounded.context), 12,
+      "Inventory concurrency must never consume the foreground read reserve");
+  }
+  {
     const f = serverFixture();
     const databases = ["https://refill-slow.firebaseio.com", database];
     const state = { databaseUrls: databases, serviceUsage: {}, orders: [], reserved: [] };

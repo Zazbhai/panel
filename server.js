@@ -103,7 +103,18 @@ const numberStatusCheckConcurrency = Math.min(maximumConcurrentDatabaseReads,
 const numberStatusCheckDeviceConcurrency = readPositiveIntegerEnv(
   "NUMBER_STATUS_CHECK_DEVICE_CONCURRENCY", 8, 1, 16
 );
-const numberMappingPrefetchConcurrency = readPositiveIntegerEnv("NUMBER_MAPPING_PREFETCH_CONCURRENCY", 30, 1, 32);
+const numberMappingPrefetchRatePerMinute = readPositiveIntegerEnv(
+  "NUMBER_MAPPING_PREFETCH_RATE_PER_MINUTE", 1000, 60, 10000
+);
+const defaultNumberMappingPrefetchConcurrency = Math.min(
+  backgroundDatabaseReadLimit,
+  Math.max(32, Math.ceil(numberMappingPrefetchRatePerMinute
+    * numberBackgroundDatabaseTimeoutMs / 60000))
+);
+const numberMappingPrefetchConcurrency = readPositiveIntegerEnv(
+  "NUMBER_MAPPING_PREFETCH_CONCURRENCY", defaultNumberMappingPrefetchConcurrency,
+  1, backgroundDatabaseReadLimit
+);
 const numberMappingPrefetchIntervalMs = readPositiveIntegerEnv("NUMBER_MAPPING_PREFETCH_INTERVAL_MS", 15000, 5000, 300000);
 const numberMappingPrefetchTaskTimeoutMs = readPositiveIntegerEnv(
   "NUMBER_MAPPING_PREFETCH_TASK_TIMEOUT_MS", 12000, 3000, 120000
