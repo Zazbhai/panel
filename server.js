@@ -68,7 +68,7 @@ const activeNumberCacheTtlMs = 30000;
 const numberFetchTimeoutMs = 30000;
 const numberStatusCheckTimeoutMs = readPositiveIntegerEnv("NUMBER_STATUS_CHECK_TIMEOUT_MS", 1500, 500, 10000);
 const numberBackgroundDatabaseTimeoutMs = readPositiveIntegerEnv(
-  "NUMBER_BACKGROUND_DATABASE_TIMEOUT_MS", 5000, 1000, 30000
+  "NUMBER_BACKGROUND_DATABASE_TIMEOUT_MS", 10000, 1000, 30000
 );
 const numberStatusCheckDatabaseLimit = readPositiveIntegerEnv("NUMBER_STATUS_CHECK_DATABASE_LIMIT", 64, 1, 128);
 // A full sweep spans many databases; keep each verified status usable long
@@ -1496,9 +1496,10 @@ async function prefetchAllNumberMappings() {
         const clientsEndpoint = `${database}/clients.json`;
         deleteSharedDatabaseCacheEntry(clientsEndpoint);
         sharedDatabaseJsonErrors.delete(clientsEndpoint);
+        const knownMappings = await waitForAbortable(store.call("mappings", database), taskController.signal);
         const snapshot = await fetchActiveClientsSnapshot(
-          database, numberStatusCheckTimeoutMs, numberMappingPrefetchIntervalMs,
-          taskController.signal, 1
+          database, numberBackgroundDatabaseTimeoutMs, numberMappingPrefetchIntervalMs,
+          taskController.signal, 1, { deviceIds: knownMappings.map((item) => item.deviceId) }
         );
         const clients = snapshot.clients;
         throwIfAborted(runController.signal);
@@ -1508,7 +1509,7 @@ async function prefetchAllNumberMappings() {
           : rememberPartialActiveClientIds(database, clients, snapshot.expiresAt);
         const mappingCount = snapshot.complete
           ? await waitForAbortable(store.call("refreshDatabaseInventory", {
-            database, onlineDeviceIds: [...onlineIds], now: checkedAt
+            database, onlineDeviceIds: [...onlineIds], now: checkedAt, preserveOnEmpty: true
           }), taskController.signal)
           : (await waitForAbortable(store.call("markOnlineBatch", Object.entries(clients).map(([deviceId, client]) => ({
             database, deviceId, online: isClientOnlineByDefault(client), now: checkedAt
@@ -2178,7 +2179,7 @@ function deleteSharedDatabaseCacheEntry(key) {
 // Large databases can exceed the response limit when clients.json is read in
 // full. Firebase's shallow form gives us only the client IDs, after which the
 // bounded per-client reads below avoid downloading unrelated records.
-async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSignal = null, priority = 0) {
+async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSignal = null, priority = 0, options = {}) {
   const endpoint = `${database}/clients.json`;
   try {
     const clients = await fetchSharedDatabaseJson(endpoint, timeoutMs, ttlMs, parentSignal, priority);
@@ -2200,13 +2201,15 @@ async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSign
       throw new Error("Firebase returned an invalid shallow clients list.");
     }
     const ids = Object.keys(shallow).filter(isValidDatabaseKey);
+    const requestedIds = options.deviceIds ? new Set(options.deviceIds) : null;
+    const idsToRead = requestedIds ? ids.filter((deviceId) => requestedIds.has(deviceId)) : ids;
     const clients = {};
     let next = 0;
     let firstError = null;
     const readClient = async () => {
-      while (next < ids.length) {
+      while (next < idsToRead.length) {
         throwIfAborted(parentSignal);
-        const deviceId = ids[next++];
+        const deviceId = idsToRead[next++];
         try {
           const client = await fetchSharedDatabaseJson(
             `${database}/clients/${encodeURIComponent(deviceId)}.json`,
@@ -2221,9 +2224,9 @@ async function fetchActiveClientsSnapshot(database, timeoutMs, ttlMs, parentSign
       }
     };
     await Promise.all(Array.from(
-      { length: Math.min(numberMappingDeviceConcurrency, ids.length) }, readClient
+      { length: Math.min(numberMappingDeviceConcurrency, idsToRead.length) }, readClient
     ));
-    return { clients, complete: !firstError, expiresAt: Date.now() + ttlMs };
+    return { clients, complete: !requestedIds && !firstError, expiresAt: Date.now() + ttlMs };
   }
 }
 
@@ -2386,8 +2389,13 @@ function rememberPartialActiveClientIds(database, clients, expiresAt) {
 
 async function readActiveNumbers(database, isAvailable = () => true, parentSignal = null, requiredCandidates = 1, excludedNumbers = null, scanAll = false, onDiscover = null, readPriority = scanAll ? 1 : 0, preserveEmptySnapshot = false, messageReadBudget = null) {
   const databaseTimeoutMs = readPriority > 0 ? numberBackgroundDatabaseTimeoutMs : numberFetchTimeoutMs;
+  const store = await getRuntimeStore();
+  // Request-path checks only need to revalidate saved devices. Full discovery
+  // deliberately reads every shallow client ID so new mappings are found.
+  const knownMappings = await store.call("mappings", database);
   const clientSnapshot = await fetchActiveClientsSnapshot(
-    database, databaseTimeoutMs, activeClientsCacheTtlMs, parentSignal, readPriority
+    database, databaseTimeoutMs, activeClientsCacheTtlMs, parentSignal, readPriority,
+    scanAll || !knownMappings.length ? {} : { deviceIds: knownMappings.map((item) => item.deviceId) }
   );
   const clients = clientSnapshot.clients;
   const snapshotCheckedAt = Date.now();
@@ -2419,8 +2427,6 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
   const directDiscovered = [];
   // Known mappings survive restarts and are shared across services. A scan must not
   // download the same device's SMS history just to rediscover its phone number.
-  const store = await getRuntimeStore();
-  const knownMappings = await store.call("mappings", database);
   // Record the successful clients snapshot even for a previously unmapped
   // database, so mappings discovered below immediately qualify for ready stock.
   const activeIds = new Set(activeClients.map(([id]) => id));

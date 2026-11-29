@@ -226,6 +226,12 @@ const state = { initialized: true, databaseUrls: [database], orders: [], service
       .all().map((row) => [row.device_id, row.online, row.checked_at]), [
       ["snapshot-offline", 0, snapshotCheckedAt], ["snapshot-online", 1, snapshotCheckedAt]
     ], "One clients snapshot must update all saved online states in a single SQLite pass");
+    const preservedCheckedAt = Date.now();
+    snapshotStore.refreshDatabaseInventory({ database, onlineDeviceIds: [], now: preservedCheckedAt, preserveOnEmpty: true });
+    const preserved = snapshotStore.sql("SELECT online,checked_at FROM numbers WHERE device_id='snapshot-online'").get();
+    assert.equal(preserved.online, 1);
+    assert.equal(preserved.checked_at, preservedCheckedAt,
+      "A transient empty inventory snapshot must preserve and refresh existing online mappings");
     snapshotStore.close();
     summaryStore.close();
     const cycleStore = new RuntimeStore(":memory:");

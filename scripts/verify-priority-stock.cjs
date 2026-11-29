@@ -157,7 +157,7 @@ async function prepareMappings() {
 }
 
 async function priorityDiscoveryIsIncremental() {
-  const f = fixture({ env: { PRIORITY_STOCK_SCAN_CANDIDATES: "256" } });
+  const f = fixture({ env: { PRIORITY_STOCK_SCAN_CANDIDATES: "256", PRIORITY_STOCK_DATABASE_CONCURRENCY: "8" } });
   await f.context.getRuntimeStore();
   let args;
   f.context.readActiveNumberInventories = async (...values) => {

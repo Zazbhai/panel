@@ -437,7 +437,12 @@ class RuntimeStore {
   }
   markDatabaseOnline({ database, onlineDeviceIds = [], now = Date.now(), preserveOnEmpty = false }) {
     if (onlineDeviceIds.length === 0 && preserveOnEmpty
-      && this.sql("SELECT 1 FROM numbers WHERE database_url=? LIMIT 1").get(database)) return 0;
+      && this.sql("SELECT 1 FROM numbers WHERE database_url=? LIMIT 1").get(database)) {
+      this.sql("UPDATE numbers SET checked_at=? WHERE database_url=?").run(now, database);
+      this.sql("INSERT INTO database_checks VALUES(?,?) ON CONFLICT(database_url) DO UPDATE SET checked_at=excluded.checked_at")
+        .run(database, now);
+      return this.sql("SELECT COUNT(*) AS count FROM numbers WHERE database_url=?").get(database).count;
+    }
     const ids = JSON.stringify(onlineDeviceIds);
     const changes = this.sql("UPDATE numbers SET online=(device_id IN (SELECT value FROM json_each(?))),checked_at=? "
       + "WHERE database_url=? AND (online!=(device_id IN (SELECT value FROM json_each(?))) OR checked_at<=?)")
@@ -557,12 +562,17 @@ class RuntimeStore {
       + "ORDER BY savedNumbers DESC,c.database_url")
       .all(JSON.stringify(databases), now - 86400000, now - onlineTtl, now - onlineTtl, now);
   }
-  refreshDatabaseInventory({ database, onlineDeviceIds = [], now = Date.now() }) {
+  refreshDatabaseInventory({ database, onlineDeviceIds = [], now = Date.now(), preserveOnEmpty = false }) {
     return this.transaction(() => {
       // Do not erase a populated database on a transient empty clients.json
       // response. A later successful sweep or device check can update it.
       if (onlineDeviceIds.length === 0
         && this.sql("SELECT 1 FROM numbers WHERE database_url=? LIMIT 1").get(database)) {
+        if (preserveOnEmpty) {
+          this.sql("UPDATE numbers SET checked_at=? WHERE database_url=?").run(now, database);
+          this.sql("INSERT INTO database_checks VALUES(?,?) ON CONFLICT(database_url) DO UPDATE SET checked_at=excluded.checked_at")
+            .run(database, now);
+        }
         return this.sql("SELECT COUNT(*) AS count FROM numbers WHERE database_url=?").get(database).count;
       }
       const ids = JSON.stringify(onlineDeviceIds);
