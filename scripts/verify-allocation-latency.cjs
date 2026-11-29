@@ -201,6 +201,10 @@ function configureService(f) {
     f.setRotation({ initialized: true, databaseUrls: databases, serviceUsage: {}, orders: [] });
     await f.context.getRuntimeStore();
     f.context.readRotationMetadata = async () => ({ databaseUrls: databases });
+    f.context.setTimeout = (callback, delay) => {
+      if (delay <= 2499) setImmediate(callback);
+      return { unref() {} };
+    };
     f.fetch = async (url) => url.startsWith(databases[1])
       ? { ok: false, status: 503, headers: { get: () => null } }
       : { ok: true, status: 200, json: async () => ({}) };
@@ -403,8 +407,13 @@ function configureService(f) {
     f.runtime.rememberBatch(mappings);
     const online = { "saved-0": { status: true }, "saved-1": { status: false }, "saved-2": { status: true } };
     f.fetch = async (url) => {
-      assert.equal(url, database + "/clients.json",
-        "Recurring refresh must query saved device statuses, not scan message history");
+      if (String(url).includes("/messages/")) {
+        const deviceIndex = Number(String(url).match(/saved-(\d+)/)?.[1]);
+        return { ok: true, status: 200, json: async () => ({ latest: {
+          message: `Mobile Number: ${9000000400 + deviceIndex}`, timestamp: Date.now()
+        } }) };
+      }
+      assert.equal(url, database + "/clients.json", "Recurring refresh should fetch client status first");
       return { ok: true, status: 200, json: async () => online };
     };
     await f.context.prefetchAllNumberMappings();
@@ -414,7 +423,8 @@ function configureService(f) {
       "Background refresh must make saved online mappings available in local stock");
     assert.equal(f.runtime.candidates({ service: "saved-service", databases: [database],
       limit: 10, freshOnly: true }).length, 2);
-    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests.length, 3,
+      "Inventory should verify messages only for saved mappings whose clients are online and lack phone fields");
   }
   {
     const f = await inventoryFixture(12, 20000, false);
@@ -853,6 +863,10 @@ function configureService(f) {
     ];
     f.context.readRotationMetadata = async () => ({ databaseUrls: databases });
     await f.context.getRuntimeStore();
+    f.context.setTimeout = (callback, delay) => {
+      if (delay <= 2499) setImmediate(callback);
+      return { unref() {} };
+    };
     f.runtime.remember({ database: databases[0], deviceId: "device-a", number: "9000000091" });
     f.runtime.remember({ database: databases[1], deviceId: "device-b", number: "9000000092" });
     let calls = 0;
@@ -875,6 +889,10 @@ function configureService(f) {
     const f = new serverFixture();
     const database = "https://discovery-failure.firebaseio.com";
     f.context.readRotationMetadata = async () => ({ databaseUrls: [database] });
+    f.context.setTimeout = (callback, delay) => {
+      if (delay <= 2499) setImmediate(callback);
+      return { unref() {} };
+    };
     f.fetch = async (url) => String(url).endsWith("/clients.json")
       ? { ok: true, status: 200, json: async () => ({ "device-1": { status: true } }) }
       : { ok: false, status: 503, headers: { get: () => null } };
@@ -883,6 +901,74 @@ function configureService(f) {
     assert.equal(progress.failed, 1);
     assert.equal(progress.statusFailed, 0, "A successful clients read must not be reported as a status failure");
     assert.equal(progress.discoveryFailed, 1, "A failed messages read must be reported as a number discovery failure");
+  }
+  {
+    const f = new serverFixture();
+    const database = "https://mapping-verification.firebaseio.com";
+    f.context.readRotationMetadata = async () => ({ databaseUrls: [database] });
+    await f.context.getRuntimeStore();
+    f.runtime.remember({ database, deviceId: "device-1", number: "9000000011" });
+    f.fetch = async (url) => {
+      if (String(url).endsWith("/clients.json")) {
+        return { ok: true, status: 200, json: async () => ({ "device-1": { status: true } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({
+        latest: { message: "Mobile Number: 9000000012", timestamp: Date.now() }
+      }) };
+    };
+    await f.context.prefetchAllNumberMappings();
+    const mapping = f.runtime.mappings(database).find((item) => item.deviceId === "device-1");
+    assert.equal(mapping.number, "9000000012", "A saved mapping must be replaced when messages report a newer number");
+    assert.equal(f.mappingPrefetchState().discoveryFailed, 0);
+  }
+  {
+    const f = new serverFixture();
+    const database = "https://number-cross-check.firebaseio.com";
+    f.context.readRotationMetadata = async () => ({ databaseUrls: [database] });
+    await f.context.getRuntimeStore();
+    f.runtime.remember({ database, deviceId: "device-1", number: "9000000011" });
+    f.fetch = async (url) => String(url).endsWith("/clients.json")
+      ? { ok: true, status: 200, json: async () => ({ "device-1": { status: true, mobNo: "919000000012" } }) }
+      : { ok: true, status: 200, json: async () => ({ latest: {
+        message: "Mobile Number: 9000000013", timestamp: Date.now()
+      } }) };
+    await f.context.prefetchAllNumberMappings();
+    const mapping = f.runtime.mappings(database).find((item) => item.deviceId === "device-1");
+    assert.equal(mapping.number, "9000000012", "clients/{id}.json remains authoritative when messages disagree");
+    assert.equal(f.mappingPrefetchState().numberMismatches, 1);
+  }
+  {
+    const f = new serverFixture();
+    const database = "https://invalid-saved-mapping.firebaseio.com";
+    f.context.readRotationMetadata = async () => ({ databaseUrls: [database] });
+    await f.context.getRuntimeStore();
+    f.runtime.remember({ database, deviceId: "device-1", number: "9000000011" });
+    f.fetch = async (url) => String(url).endsWith("/clients.json")
+      ? { ok: true, status: 200, json: async () => ({ "device-1": { status: true } }) }
+      : { ok: true, status: 200, json: async () => ({}) };
+    await f.context.prefetchAllNumberMappings();
+    assert.equal(f.runtime.mappings(database).length, 0,
+      "A checked mapping must be removed when messages contain no usable number");
+    await f.context.prefetchAllNumberMappings();
+    assert.equal(f.runtime.mappings(database).length, 0,
+      "The client number must not immediately recreate a mapping whose messages failed verification");
+  }
+  {
+    const f = new serverFixture();
+    const database = "https://unreadable-saved-mapping.firebaseio.com";
+    f.context.readRotationMetadata = async () => ({ databaseUrls: [database] });
+    f.context.setTimeout = (callback, delay) => {
+      if (delay <= 2499) setImmediate(callback);
+      return { unref() {} };
+    };
+    await f.context.getRuntimeStore();
+    f.runtime.remember({ database, deviceId: "device-1", number: "9000000011" });
+    f.fetch = async (url) => String(url).endsWith("/clients.json")
+      ? { ok: true, status: 200, json: async () => ({ "device-1": { status: true, mobNo: "9000000011" } }) }
+      : { ok: false, status: 503, headers: { get: () => null } };
+    await f.context.prefetchAllNumberMappings();
+    assert.equal(f.runtime.mappings(database).length, 0,
+      "A checked mapping must be removed when its messages cannot be read, even when clients has a number");
   }
   console.log("PASS: allocation queue cancellation, read capacity, first-ready verification, warm burst uniqueness, offline invalidation, and request deadlines.");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

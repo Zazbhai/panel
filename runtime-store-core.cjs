@@ -408,6 +408,11 @@ class RuntimeStore {
     return this.sql("SELECT device_id AS deviceId,number,verified_at AS verifiedAt FROM numbers WHERE database_url=? AND verified_at>?")
       .all(database, Date.now() - 86400000);
   }
+  forgetMapping({ database, deviceId }) {
+    return this.sql("DELETE FROM numbers WHERE database_url=? AND device_id=? "
+      + "AND NOT EXISTS (SELECT 1 FROM leases WHERE leases.number=numbers.number AND leases.expires_at>?)")
+      .run(database, deviceId, Date.now()).changes;
+  }
   advanceCycle({ service, databases, now = Date.now(), mappingTtl = 86400000 }) {
     return this.transaction(() => {
       const state = this.sql("SELECT cycle,cursor_url FROM service_cycles WHERE service=?").get(service);

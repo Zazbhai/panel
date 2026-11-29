@@ -246,8 +246,9 @@ async function loadStock() {
         && Number.isSafeInteger(prefetch.discoveryFailed);
       const statusFailed = hasFailureBreakdown ? prefetch.statusFailed : 0;
       const discoveryFailed = hasFailureBreakdown ? prefetch.discoveryFailed : 0;
+      const numberMismatches = Number.isSafeInteger(prefetch.numberMismatches) ? prefetch.numberMismatches : 0;
       const failureDetails = hasFailureBreakdown
-        ? `${stockNumberFormat.format(statusFailed)} status refresh failures; ${stockNumberFormat.format(discoveryFailed)} number discovery failures`
+        ? `${stockNumberFormat.format(statusFailed)} status refresh failures; ${stockNumberFormat.format(discoveryFailed)} number discovery failures; ${stockNumberFormat.format(numberMismatches)} client/message mismatches`
         : `${stockNumberFormat.format(prefetch.failed || 0)} inventory failures`;
       mappingPrefetchStatus.textContent = prefetch.status === "discovering"
         ? `Discovering mappings: ${stockNumberFormat.format(prefetch.discoveryCompleted || 0)} of ${stockNumberFormat.format(prefetch.discoveryTotal || prefetch.total)} databases scanned; ${stockNumberFormat.format(prefetch.mappings || 0)} mappings saved.`
@@ -256,7 +257,7 @@ async function loadStock() {
         : prefetch.status === "partial"
           ? `Inventory preparation saved ${stockNumberFormat.format(prefetch.mappings || 0)} number mappings. ${failureDetails}.`
           : prefetch.status === "complete"
-            ? `Inventory preparation complete: ${stockNumberFormat.format(prefetch.completed)} databases checked and ${stockNumberFormat.format(prefetch.mappings || 0)} mappings saved.`
+            ? `Inventory preparation complete: ${stockNumberFormat.format(prefetch.completed)} databases checked and ${stockNumberFormat.format(prefetch.mappings || 0)} mappings saved; ${stockNumberFormat.format(numberMismatches)} client/message mismatches.`
             : prefetch.status === "failed"
               ? "Inventory preparation failed before it completed. Check the server logs."
               : "Inventory preparation has not started.";

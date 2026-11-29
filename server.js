@@ -151,6 +151,8 @@ const numberMappingDeviceConcurrency = readPositiveIntegerEnv(
   Math.max(1, Math.min(4, backgroundDatabaseReadLimit)),
   1, 16
 );
+const numberMappingVerifyBatchSize = readPositiveIntegerEnv("NUMBER_MAPPING_VERIFY_BATCH_SIZE", 64, 1, 512);
+const numberMappingVerifyIntervalMs = readPositiveIntegerEnv("NUMBER_MAPPING_VERIFY_INTERVAL_MS", 1800000, 60000, 86400000);
 const maximumConcurrentProviderReads = readPositiveIntegerEnv("MAX_CONCURRENT_PROVIDER_READS", 16, 1, 64);
 const slowDatabaseCooldownMs = 30000;
 const recentOrdersCacheTtlMs = 3000;
@@ -258,8 +260,10 @@ let numberMappingProgressPublishAt = 0;
 let numberMappingProgressPublishPending = false;
 let numberMappingPrefetchState = {
   status: "idle", total: 0, completed: 0, failed: 0, statusFailed: 0, discoveryFailed: 0, mappings: 0,
-  discoveryTotal: 0, discoveryCompleted: 0, startedAt: null, completedAt: null
+  discoveryTotal: 0, discoveryCompleted: 0, numberMismatches: 0, startedAt: null, completedAt: null
 };
+const numberMessageVerificationAt = new Map();
+const numberMessageVerificationFailedAt = new Map();
 
 function publishNumberMappingProgress(force = false) {
   const now = Date.now();
@@ -1517,7 +1521,7 @@ async function prefetchAllNumberMappings() {
     status: databases.length ? "running" : "complete",
     total: databases.length, completed: 0, failed: 0, statusFailed: 0, discoveryFailed: 0,
     mappings: progress.mappings || 0,
-    discoveryTotal: databases.length, discoveryCompleted: 0,
+    discoveryTotal: databases.length, discoveryCompleted: 0, numberMismatches: 0,
     startedAt: Date.now(), completedAt: databases.length ? null : Date.now()
   };
   await publishNumberMappingProgress(true);
@@ -1527,7 +1531,6 @@ async function prefetchAllNumberMappings() {
   const pendingDatabases = databases.filter((database) =>
     (inventoryFailureBackoff.get(database)?.retryAt || 0) <= Date.now());
   numberMappingPrefetchState.completed = databases.length - pendingDatabases.length;
-  let refreshedMappingCount = 0;
   const failedDatabases = new Set();
   const unavailable503Databases = new Set();
   const pendingSet = new Set(pendingDatabases);
@@ -1559,6 +1562,12 @@ async function prefetchAllNumberMappings() {
     const taskTimeout = setTimeout(() => taskController.abort(), numberMappingDiscoveryTaskTimeoutMs);
     runController.signal.addEventListener("abort", abortTask, { once: true });
     try {
+      // Refresh leases immediately before message reads, since a number may
+      // have been reserved while this database waited in the discovery queue.
+      const allocationState = await waitForAbortable(
+        store.call("allocationState", "__inventory__"), taskController.signal
+      );
+      const reservedNumbers = new Set(allocationState?.reserved || []);
       const discovery = await waitForAbortable(readActiveNumbers(
         database,
         () => true,
@@ -1566,7 +1575,8 @@ async function prefetchAllNumberMappings() {
         2,
         null,
         true,
-        async (entries, checkedAt) => {
+        async (entries, checkedAt, knownMappingIds = new Set()) => {
+          const newMappings = entries.filter((entry) => entry.number && !knownMappingIds.has(entry.deviceId));
           const mappings = entries.filter((entry) => entry.number).map((entry) => ({
             database,
             deviceId: entry.deviceId,
@@ -1577,13 +1587,23 @@ async function prefetchAllNumberMappings() {
           }));
           if (!mappings.length) return;
           await store.call("rememberBatch", mappings);
-          numberMappingPrefetchState.mappings += mappings.length;
+          for (const entry of mappings) knownMappingIds.add(entry.deviceId);
+          numberMappingPrefetchState.mappings += newMappings.length;
           numberMappingPrefetchLastProgressAt = Date.now();
         },
         1,
         true,
         null,
-        snapshotOverride?.complete ? snapshotOverride : null
+        snapshotOverride,
+        { remaining: numberMappingVerifyBatchSize },
+        reservedNumbers,
+        async (deviceId) => {
+          const removed = await store.call("forgetMapping", { database, deviceId });
+          if (removed) {
+            activeNumberCache.delete(`${database}|${deviceId}`);
+            numberMappingPrefetchState.mappings = Math.max(0, numberMappingPrefetchState.mappings - removed);
+          }
+        }
       ), taskController.signal);
       if (discovery.messageReadFailures > 0) {
         discoveryFailures += 1;
@@ -1597,6 +1617,7 @@ async function prefetchAllNumberMappings() {
           numberMappingPrefetchState.failed += 1;
         }
       }
+      numberMappingPrefetchState.numberMismatches += discovery.numberMismatches || 0;
     } catch (error) {
       if (runController.signal.aborted) throw error;
       discoveryFailures += 1;
@@ -1655,20 +1676,21 @@ async function prefetchAllNumberMappings() {
         const onlineIds = snapshot.complete
           ? rememberActiveClientIds(database, clients, snapshot.expiresAt)
           : rememberPartialActiveClientIds(database, clients, snapshot.expiresAt);
-        const mappingCount = snapshot.complete
-          ? await waitForAbortable(store.call("refreshDatabaseInventory", {
+        if (snapshot.complete) {
+          await waitForAbortable(store.call("refreshDatabaseInventory", {
             database, onlineDeviceIds: [...onlineIds], now: checkedAt, preserveOnEmpty: true
-          }), taskController.signal)
-          : Object.keys(clients).length === 0
-            ? await waitForAbortable(store.call("refreshDatabaseInventory", {
+          }), taskController.signal);
+        } else if (Object.keys(clients).length === 0) {
+          await waitForAbortable(store.call("refreshDatabaseInventory", {
               database, onlineDeviceIds: [], now: checkedAt, preserveOnEmpty: true
-            }), taskController.signal)
-            : (await waitForAbortable(store.call("markOnlineBatch", Object.entries(clients).map(([deviceId, client]) => ({
+          }), taskController.signal);
+        } else {
+          await waitForAbortable(store.call("markOnlineBatch", Object.entries(clients).map(([deviceId, client]) => ({
             database, deviceId, online: isClientOnlineByDefault(client), now: checkedAt
-          }))), taskController.signal),
-            await waitForAbortable(store.call("recordDatabaseCheck", { database, now: checkedAt }), taskController.signal), 0);
+          }))), taskController.signal);
+          await waitForAbortable(store.call("recordDatabaseCheck", { database, now: checkedAt }), taskController.signal);
+        }
         inventoryFailureBackoff.delete(database);
-        refreshedMappingCount += mappingCount;
         discoveryQueue.push({ database, snapshot });
         signalDiscoveryWorkers();
       } catch (error) {
@@ -1699,9 +1721,8 @@ async function prefetchAllNumberMappings() {
   statusRefreshDone = true;
   signalDiscoveryWorkers();
   await Promise.all(discoveryWorkers);
-  numberMappingPrefetchState.mappings = Math.max(
-    progress.mappings || 0, refreshedMappingCount, numberMappingPrefetchState.mappings || 0
-  );
+  const finalProgress = await store.call("inventoryProgress", { databases });
+  numberMappingPrefetchState.mappings = finalProgress.mappings || 0;
   numberMappingPrefetchState.status = unavailable503Databases.size
     ? "retrying"
     : numberMappingPrefetchState.failed || discoveryFailures ? "partial" : "complete";
@@ -2583,12 +2604,13 @@ async function fetchInventoryJson(endpoint, timeoutMs, ttlMs, parentSignal = nul
   }
 }
 
-async function readActiveNumbers(database, isAvailable = () => true, parentSignal = null, requiredCandidates = 1, excludedNumbers = null, scanAll = false, onDiscover = null, readPriority = scanAll ? 1 : 0, preserveEmptySnapshot = false, messageReadBudget = null, snapshotOverride = null) {
+async function readActiveNumbers(database, isAvailable = () => true, parentSignal = null, requiredCandidates = 1, excludedNumbers = null, scanAll = false, onDiscover = null, readPriority = scanAll ? 1 : 0, preserveEmptySnapshot = false, messageReadBudget = null, snapshotOverride = null, verificationBudget = null, verificationExcludedNumbers = null, onInvalidMapping = null) {
   const databaseTimeoutMs = readPriority > 0 ? numberBackgroundDatabaseTimeoutMs : numberFetchTimeoutMs;
   const store = await getRuntimeStore();
   // Request-path checks only need to revalidate saved devices. Full discovery
   // deliberately reads every shallow client ID so new mappings are found.
   const knownMappings = await store.call("mappings", database);
+  const knownMappingIds = new Set(knownMappings.map((item) => item.deviceId));
   const clientSnapshot = snapshotOverride || await fetchActiveClientsSnapshot(
     database, databaseTimeoutMs, activeClientsCacheTtlMs, parentSignal, readPriority,
     scanAll || !knownMappings.length ? {} : { deviceIds: knownMappings.map((item) => item.deviceId) }
@@ -2611,6 +2633,7 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
   else rememberPartialActiveClientIds(database, clients, snapshotExpiresAt);
   const numbers = new Map();
   let messageReadFailures = 0;
+  let numberMismatches = 0;
   let upstreamError = null;
   const batchController = new AbortController();
   const abortForParent = () => batchController.abort();
@@ -2621,8 +2644,11 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
   const now = Date.now();
   const uncachedClients = [];
   const directDiscovered = [];
-  // Known mappings survive restarts and are shared across services. A scan must not
-  // download the same device's SMS history just to rediscover its phone number.
+  const directNumbers = new Map();
+  const verificationIds = new Set();
+  // Known mappings survive restarts and are shared across services. Discovery
+  // verifies a bounded rolling subset of eligible saved mappings, while still
+  // avoiding an unbounded SMS-history download for every device in one pass.
   // Record the successful clients snapshot even for a previously unmapped
   // database, so mappings discovered below immediately qualify for ready stock.
   const activeIds = new Set(activeClients.map(([id]) => id));
@@ -2652,19 +2678,56 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
   for (const [deviceId, client] of activeClients) {
     const clientNumber = extractClientPhoneNumber(client);
     if (clientNumber) {
+      directNumbers.set(deviceId, clientNumber);
       const candidate = { deviceId, number: clientNumber, verifiedAt: snapshotCheckedAt };
       cacheActiveNumber(database, candidate);
       if (!numbers.has(clientNumber)) numbers.set(clientNumber, candidate);
-      directDiscovered.push(candidate);
+      const verificationKey = `${database}|${deviceId}`;
+      const previousMapping = activeNumberCache.get(verificationKey)?.number
+        || durableMappings.get(deviceId)?.number
+        || null;
+      const previousVerificationFailure = numberMessageVerificationFailedAt.get(verificationKey) || 0;
+      const recentlyInvalidated = previousVerificationFailure > 0
+        && (numberMessageVerificationAt.get(verificationKey) || 0) > now - numberMappingVerifyIntervalMs;
+      const verifyMessages = scanAll
+        && (knownMappingIds.has(deviceId) || previousVerificationFailure > 0)
+        && !recentlyInvalidated
+        && verificationBudget?.remaining > 0
+        && !verificationExcludedNumbers?.has(previousMapping || clientNumber)
+        && (numberMessageVerificationAt.get(verificationKey) || 0) <= now - numberMappingVerifyIntervalMs;
+      if (recentlyInvalidated) continue;
+      if (verifyMessages) {
+        numberMessageVerificationAt.set(verificationKey, now);
+        verificationBudget.remaining -= 1;
+        verificationIds.add(deviceId);
+        uncachedClients.push([deviceId]);
+      } else directDiscovered.push(candidate);
       continue;
     }
     const key = `${database}|${deviceId}`;
+    const verificationKey = `${database}|${deviceId}`;
+    const recentlyInvalidated = numberMessageVerificationFailedAt.has(verificationKey)
+      && (numberMessageVerificationAt.get(verificationKey) || 0) > now - numberMappingVerifyIntervalMs;
+    if (recentlyInvalidated) continue;
     const memory = activeNumberCache.get(key);
     const cached = memory?.expiresAt > now ? memory : durableMappings.get(deviceId);
     if (cached && cached.expiresAt > now) {
       if (cached.number) {
         const candidate = { deviceId, number: cached.number, verifiedAt: cached.verifiedAt };
         numbers.set(cached.number, candidate);
+        const verificationKey = `${database}|${deviceId}`;
+        const verifyCached = verificationBudget?.remaining > 0
+          && !verificationExcludedNumbers?.has(cached.number)
+          && (numberMessageVerificationAt.get(verificationKey) || 0) <= now - numberMappingVerifyIntervalMs;
+        if (verifyCached) {
+          // Keep the saved candidate available while the message read confirms
+          // or replaces it. A transient message failure must not erase stock.
+          numberMessageVerificationAt.set(verificationKey, now);
+          verificationBudget.remaining -= 1;
+          verificationIds.add(deviceId);
+          uncachedClients.push([deviceId]);
+          continue;
+        }
         const eligible = (value) => isAvailable(value) && !excludedNumbers?.has(value.number);
         if (!scanAll && requiredCandidates <= 1 && eligible({ ...candidate, database })) {
           if (parentSignal) parentSignal.removeEventListener("abort", abortForParent);
@@ -2676,8 +2739,18 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
     uncachedClients.push([deviceId]);
   }
   if (directDiscovered.length && typeof onDiscover === "function") {
-    await onDiscover(directDiscovered, snapshotCheckedAt);
+    await onDiscover(directDiscovered, snapshotCheckedAt, knownMappingIds);
   }
+  const invalidateVerifiedMapping = async (deviceId, error) => {
+    await onInvalidMapping?.(deviceId, error);
+    numberMessageVerificationFailedAt.set(`${database}|${deviceId}`, Date.now());
+    knownMappingIds.delete(deviceId);
+    durableMappings.delete(deviceId);
+    activeNumberCache.delete(`${database}|${deviceId}`);
+    for (const [number, candidate] of numbers) {
+      if (candidate.deviceId === deviceId) numbers.delete(number);
+    }
+  };
   if (!scanAll && requiredCandidates <= 1) {
     const direct = [...numbers.values()].find((candidate) =>
       isAvailable({ ...candidate, database }) && !excludedNumbers?.has(candidate.number));
@@ -2704,25 +2777,37 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
         const [deviceId] = candidates[nextDevice++];
         let candidate;
         try {
-          candidate = {
-            deviceId,
-            number: getLatestCarrierNumber(await fetchSharedDatabaseJson(
+          const messageNumber = getLatestCarrierNumber(await fetchSharedDatabaseJson(
               getMessagesEndpoint(database, deviceId),
               databaseTimeoutMs, numberMessagesCacheTtlMs, batchController.signal, readPriority
-            ))
-          };
+            ));
+          const clientNumber = directNumbers.get(deviceId) || null;
+          if (verificationIds.has(deviceId) && !messageNumber) {
+            await invalidateVerifiedMapping(deviceId, null);
+            continue;
+          }
+          numberMessageVerificationFailedAt.delete(`${database}|${deviceId}`);
+          if (clientNumber && messageNumber && clientNumber !== messageNumber) numberMismatches += 1;
+          candidate = { deviceId, number: clientNumber || messageNumber, verifiedAt: snapshotCheckedAt };
         } catch (error) {
           if (batchController.signal.aborted) return;
           messageReadFailures += 1;
           if (!upstreamError && (error.status || error.code)) upstreamError = error;
+          if (verificationIds.has(deviceId)) await invalidateVerifiedMapping(deviceId, error);
           continue;
         }
         if (batchController.signal.aborted) return;
+        if (!candidate.number) {
+          if (verificationIds.has(deviceId)) await invalidateVerifiedMapping(deviceId, null);
+          continue;
+        }
+        for (const [number, existing] of numbers) {
+          if (existing.deviceId === deviceId && number !== candidate.number) numbers.delete(number);
+        }
         cacheActiveNumber(database, candidate);
-        if (!candidate.number) continue;
         numbers.set(candidate.number, candidate);
         if (typeof onDiscover === "function") {
-          await onDiscover([candidate], snapshotCheckedAt);
+          await onDiscover([candidate], snapshotCheckedAt, knownMappingIds);
         }
       }
     };
@@ -2730,7 +2815,7 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
       await Promise.all(Array.from(
         { length: Math.min(numberMappingDeviceConcurrency, candidates.length) }, scanDevice
       ));
-      return { numbers: [...numbers.values()], messageReadFailures, upstreamError };
+      return { numbers: [...numbers.values()], messageReadFailures, numberMismatches, upstreamError };
     } finally {
       batchController.abort();
       parentSignal?.removeEventListener("abort", abortForParent);
