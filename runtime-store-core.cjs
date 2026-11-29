@@ -635,18 +635,25 @@ class RuntimeStore {
       // Numbers attempted in an older no-OTP cycle are valid fallback stock;
       // only numbers attempted in the current cycle are excluded. Fresh,
       // never-tried numbers are ordered first.
-      const row = this.sql("SELECT n.database_url,n.device_id,n.number FROM numbers n "
+      const baseQuery = "SELECT n.database_url,n.device_id,n.number FROM numbers n "
         + "JOIN database_checks d ON d.database_url=n.database_url "
         + "LEFT JOIN service_usage current_usage ON current_usage.service=? AND current_usage.number=n.number AND current_usage.cycle=? "
         + "WHERE n.online=1 AND n.checked_at>? AND n.verified_at>? AND d.checked_at>? "
         + "AND n.database_url IN (SELECT value FROM json_each(?)) "
         + "AND current_usage.number IS NULL "
         + "AND NOT EXISTS(SELECT 1 FROM service_locks l WHERE l.service=? AND l.number=n.number) "
-        + "AND NOT EXISTS(SELECT 1 FROM leases r WHERE r.number=n.number AND r.expires_at>?) "
-        + "ORDER BY CASE WHEN EXISTS(SELECT 1 FROM service_usage u WHERE u.service=? AND u.number=n.number) THEN 1 ELSE 0 END,"
-        + "n.checked_at DESC,n.number LIMIT 1")
-        .get(service, currentCycle, now - onlineTtl, now - mappingTtl, now - onlineTtl,
-          JSON.stringify(databases), service, now, service);
+        + "AND NOT EXISTS(SELECT 1 FROM leases r WHERE r.number=n.number AND r.expires_at>?) ";
+      const queryArgs = [service, currentCycle, now - onlineTtl, now - mappingTtl,
+        now - onlineTtl, JSON.stringify(databases), service, now];
+      // Avoid sorting every eligible number by a correlated "used before"
+      // expression. The first indexed lookup serves never-tried stock; only
+      // when it is exhausted do we look for stock used in an older cycle.
+      const row = this.sql(baseQuery
+        + "AND NOT EXISTS(SELECT 1 FROM service_usage u WHERE u.service=? AND u.number=n.number) "
+        + "ORDER BY n.checked_at DESC,n.number LIMIT 1")
+        .get(...queryArgs, service)
+        || this.sql(baseQuery + "ORDER BY n.checked_at DESC,n.number LIMIT 1")
+          .get(...queryArgs);
       if (!row) return null;
       return this.claimWithinTransaction({ ...options, service, now, onlineTtl, mappingTtl,
         candidate: { database: row.database_url, deviceId: row.device_id, number: row.number } });
