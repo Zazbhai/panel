@@ -970,5 +970,26 @@ function configureService(f) {
     assert.equal(f.runtime.mappings(database).length, 0,
       "A checked mapping must be removed when its messages cannot be read, even when clients has a number");
   }
+  {
+    const f = new serverFixture();
+    const database = "https://rolling-verification.firebaseio.com";
+    f.context.readRotationMetadata = async () => ({ databaseUrls: [database] });
+    await f.context.getRuntimeStore();
+    f.runtime.rememberBatch(Array.from({ length: 65 }, (_, index) => ({
+      database, deviceId: `rolling-${index}`, number: String(9000000200 + index)
+    })));
+    let messageReads = 0;
+    f.fetch = async (url) => String(url).endsWith("/clients.json")
+      ? { ok: true, status: 200, json: async () => Object.fromEntries(Array.from({ length: 65 }, (_, index) => [
+        `rolling-${index}`, { status: true }
+      ])) }
+      : (messageReads++, { ok: true, status: 200, json: async () => ({ latest: {
+        message: "Mobile Number: 9000000200", timestamp: Date.now()
+      } }) });
+    await f.context.prefetchAllNumberMappings();
+    assert.equal(messageReads, 64, "Each database pass should verify its bounded rolling batch");
+    await f.context.prefetchAllNumberMappings();
+    assert.equal(messageReads, 65, "The next pass should advance to mappings beyond the prior batch");
+  }
   console.log("PASS: allocation queue cancellation, read capacity, first-ready verification, warm burst uniqueness, offline invalidation, and request deadlines.");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

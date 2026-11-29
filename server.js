@@ -152,7 +152,7 @@ const numberMappingDeviceConcurrency = readPositiveIntegerEnv(
   1, 16
 );
 const numberMappingVerifyBatchSize = readPositiveIntegerEnv("NUMBER_MAPPING_VERIFY_BATCH_SIZE", 64, 1, 512);
-const numberMappingVerifyIntervalMs = readPositiveIntegerEnv("NUMBER_MAPPING_VERIFY_INTERVAL_MS", 1800000, 60000, 86400000);
+const numberMappingVerifyIntervalMs = readPositiveIntegerEnv("NUMBER_MAPPING_VERIFY_INTERVAL_MS", 300000, 60000, 86400000);
 const maximumConcurrentProviderReads = readPositiveIntegerEnv("MAX_CONCURRENT_PROVIDER_READS", 16, 1, 64);
 const slowDatabaseCooldownMs = 30000;
 const recentOrdersCacheTtlMs = 3000;
@@ -264,6 +264,7 @@ let numberMappingPrefetchState = {
 };
 const numberMessageVerificationAt = new Map();
 const numberMessageVerificationFailedAt = new Map();
+const numberMessageVerificationCursor = new Map();
 
 function publishNumberMappingProgress(force = false) {
   const now = Date.now();
@@ -2675,7 +2676,17 @@ async function readActiveNumbers(database, isAvailable = () => true, parentSigna
   }
   const durableMappings = new Map(knownMappings
     .map((item) => [item.deviceId, { number: item.number, verifiedAt: item.verifiedAt, expiresAt: item.verifiedAt + 86400000 }]));
-  for (const [deviceId, client] of activeClients) {
+  const verificationStart = scanAll && verificationBudget && activeClients.length
+    ? (numberMessageVerificationCursor.get(database) || 0) % activeClients.length
+    : 0;
+  const orderedActiveClients = verificationStart
+    ? [...activeClients.slice(verificationStart), ...activeClients.slice(0, verificationStart)]
+    : activeClients;
+  if (scanAll && verificationBudget && activeClients.length) {
+    numberMessageVerificationCursor.set(database,
+      (verificationStart + Math.max(1, verificationBudget.remaining)) % activeClients.length);
+  }
+  for (const [deviceId, client] of orderedActiveClients) {
     const clientNumber = extractClientPhoneNumber(client);
     if (clientNumber) {
       directNumbers.set(deviceId, clientNumber);
