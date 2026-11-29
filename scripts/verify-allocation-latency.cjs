@@ -32,6 +32,24 @@ function configureService(f) {
 
 (async () => {
   {
+    const f = serverFixture();
+    vm.runInContext("activeDatabaseReads = maximumConcurrentDatabaseReads", f.context);
+    const databaseReads = Array.from({ length: 2050 }, () =>
+      f.context.withDatabaseReadSlot(async () => "database-ok"));
+    assert.equal(vm.runInContext("queuedDatabaseReads.length", f.context), 2050,
+      "Firebase reads should queue beyond the former hard rejection limit");
+    vm.runInContext("activeDatabaseReads = 0; drainDatabaseReadQueue()", f.context);
+    assert((await Promise.all(databaseReads)).every((value) => value === "database-ok"));
+
+    vm.runInContext("activeProviderReads = maximumConcurrentProviderReads", f.context);
+    const providerReads = Array.from({ length: 2050 }, () =>
+      f.context.withProviderReadSlot(async () => "provider-ok"));
+    assert.equal(vm.runInContext("queuedProviderReads.length", f.context), 2050,
+      "Provider reads should queue beyond the former hard rejection limit");
+    vm.runInContext("activeProviderReads = 1; queuedProviderReads.shift()()", f.context);
+    assert((await Promise.all(providerReads)).every((value) => value === "provider-ok"));
+  }
+  {
     const f = serverFixture({ env: {
       MAX_CONCURRENT_DATABASE_READS: "256",
       FOREGROUND_DATABASE_READ_RESERVE: "64",

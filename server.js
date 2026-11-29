@@ -177,7 +177,7 @@ const priorityStockJobTimeoutMs = readPositiveIntegerEnv("PRIORITY_STOCK_JOB_TIM
 // Keep the public allocation SLA bounded even when a request lands during
 // stock discovery or SQLite contention. Safe warm claims return well below
 // this limit; anything that cannot be claimed quickly returns NO_NUMBERS.
-const numberRequestTimeoutMs = readPositiveIntegerEnv("NUMBER_REQUEST_TIMEOUT_MS", 3000, 1000, 3000);
+const numberRequestTimeoutMs = readPositiveIntegerEnv("NUMBER_REQUEST_TIMEOUT_MS", 3000, 1000, 30000);
 const partnerOrderVerifyUrl = process.env.PARTNER_ORDER_VERIFY_URL
   || "https://candysms.website/api/private/order-verify";
 const partnerOrderVerifyKey = process.env.PARTNER_ORDER_VERIFY_KEY
@@ -2034,16 +2034,9 @@ async function withDatabaseReadSlot(operation, signal = null, priority = 0) {
   if (activeDatabaseReads >= maximumConcurrentDatabaseReads
     || (priority > 0 && activeDatabaseReads >= backgroundDatabaseReadLimit)
     || queuedDatabaseReads.length > 0) {
-    // Background inventory work must wait for capacity rather than turning a
-    // shared local queue limit into a false HTTP 503 for every database in the
-    // sweep. Foreground requests still fail fast when the queue is saturated.
-    if (queuedDatabaseReads.length >= 2048 && priority === 0) {
-      const error = new Error("Firebase request capacity is full.");
-      error.status = 503;
-      error.code = "DATABASE_READ_CAPACITY";
-      error.retryAfterMs = 1000;
-      throw error;
-    }
+    // Queue foreground API work instead of rejecting it with a local 503.
+    // Callers with deadlines cancel their queued entry when that deadline is
+    // reached; requests without a deadline wait for the next available slot.
     await new Promise((resolve, reject) => {
       const entry = { resolve, resume: null, priority, sequence: databaseReadSequence++ };
       const resume = () => {
@@ -2082,12 +2075,6 @@ async function withDatabaseReadSlot(operation, signal = null, priority = 0) {
 async function withProviderReadSlot(operation, signal = null) {
   throwIfAborted(signal);
   if (activeProviderReads >= maximumConcurrentProviderReads || queuedProviderReads.length > 0) {
-    if (queuedProviderReads.length >= 2048) {
-      const error = new Error("Provider request capacity is full.");
-      error.status = 503;
-      error.retryAfterMs = 1000;
-      throw error;
-    }
     await new Promise((resolve, reject) => {
       const resume = () => {
         signal?.removeEventListener("abort", abort);
