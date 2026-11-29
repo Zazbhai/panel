@@ -152,7 +152,7 @@ async function loadManualInventoryCheckStatus() {
     failedDatabasesRemoved = state.status === "running" ? false : state.removalHandled === true;
     renderDatabaseFailures();
     manualInventoryCheckStatus.textContent = state.status === "running"
-      ? `Checking saved numbers in all databases: ${stockNumberFormat.format(state.completed || 0)} of ${stockNumberFormat.format(state.total || 0)} checked; ${stockNumberFormat.format(state.failed || 0)} failed.`
+      ? `Checking all databases in parallel with inventory refill: ${stockNumberFormat.format(state.completed || 0)} of ${stockNumberFormat.format(state.total || 0)} checked; ${stockNumberFormat.format(state.failed || 0)} failed.`
       : state.status === "partial"
         ? `Fresh checks complete: ${stockNumberFormat.format(state.total || 0)} databases checked; ${stockNumberFormat.format(state.failed || 0)} failed.`
         : state.status === "complete" && state.total > 0
@@ -242,12 +242,19 @@ async function loadStock() {
       : data.total ? `Updated at ${updated}.` : "No numbers have been saved yet.";
     const prefetch = data.mappingPrefetch;
     if (prefetch && Number.isSafeInteger(prefetch.total) && Number.isSafeInteger(prefetch.completed)) {
+      const hasFailureBreakdown = Number.isSafeInteger(prefetch.statusFailed)
+        && Number.isSafeInteger(prefetch.discoveryFailed);
+      const statusFailed = hasFailureBreakdown ? prefetch.statusFailed : 0;
+      const discoveryFailed = hasFailureBreakdown ? prefetch.discoveryFailed : 0;
+      const failureDetails = hasFailureBreakdown
+        ? `${stockNumberFormat.format(statusFailed)} status refresh failures; ${stockNumberFormat.format(discoveryFailed)} number discovery failures`
+        : `${stockNumberFormat.format(prefetch.failed || 0)} inventory failures`;
       mappingPrefetchStatus.textContent = prefetch.status === "discovering"
         ? `Discovering mappings: ${stockNumberFormat.format(prefetch.discoveryCompleted || 0)} of ${stockNumberFormat.format(prefetch.discoveryTotal || prefetch.total)} databases scanned; ${stockNumberFormat.format(prefetch.mappings || 0)} mappings saved.`
         : prefetch.status === "running" || prefetch.status === "retrying"
-        ? `Preparing inventory${prefetch.status === "retrying" ? "; retrying 503 databases" : ""}: ${stockNumberFormat.format(prefetch.completed)} of ${stockNumberFormat.format(prefetch.total)} databases checked; discovery ${stockNumberFormat.format(prefetch.discoveryCompleted || 0)} of ${stockNumberFormat.format(prefetch.discoveryTotal || prefetch.total)}; ${stockNumberFormat.format(prefetch.mappings || 0)} number mappings saved; ${stockNumberFormat.format(prefetch.failed || 0)} failed.`
+        ? `Preparing inventory${prefetch.status === "retrying" ? "; retrying 503 databases" : ""}: ${stockNumberFormat.format(prefetch.completed)} of ${stockNumberFormat.format(prefetch.total)} status checks complete; discovery ${stockNumberFormat.format(prefetch.discoveryCompleted || 0)} of ${stockNumberFormat.format(prefetch.discoveryTotal || prefetch.total)}; ${stockNumberFormat.format(prefetch.mappings || 0)} number mappings saved; ${failureDetails}.`
         : prefetch.status === "partial"
-          ? `Inventory preparation saved ${stockNumberFormat.format(prefetch.mappings || 0)} number mappings, with ${stockNumberFormat.format(prefetch.failed)} database failures of ${stockNumberFormat.format(prefetch.total)}.`
+          ? `Inventory preparation saved ${stockNumberFormat.format(prefetch.mappings || 0)} number mappings. ${failureDetails}.`
           : prefetch.status === "complete"
             ? `Inventory preparation complete: ${stockNumberFormat.format(prefetch.completed)} databases checked and ${stockNumberFormat.format(prefetch.mappings || 0)} mappings saved.`
             : prefetch.status === "failed"

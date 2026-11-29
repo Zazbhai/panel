@@ -866,8 +866,23 @@ function configureService(f) {
     assert(calls >= 3, "The inventory worker must visit every configured database, including unmapped ones");
     assert.equal(progress.completed, 3);
     assert.equal(progress.failed, 1);
+    assert.equal(progress.statusFailed, 1, "The inventory failure total should identify a client-status read failure");
+    assert.equal(progress.discoveryFailed, 0, "A status read failure must not be counted as a number discovery failure");
     assert.equal(f.runtime.sql("SELECT checked_at FROM database_checks WHERE database_url=?").get(databases[1]), undefined,
       "Failed databases must remain unchecked so the next pass retries them");
+  }
+  {
+    const f = new serverFixture();
+    const database = "https://discovery-failure.firebaseio.com";
+    f.context.readRotationMetadata = async () => ({ databaseUrls: [database] });
+    f.fetch = async (url) => String(url).endsWith("/clients.json")
+      ? { ok: true, status: 200, json: async () => ({ "device-1": { status: true } }) }
+      : { ok: false, status: 503, headers: { get: () => null } };
+    await f.context.prefetchAllNumberMappings();
+    const progress = f.mappingPrefetchState();
+    assert.equal(progress.failed, 1);
+    assert.equal(progress.statusFailed, 0, "A successful clients read must not be reported as a status failure");
+    assert.equal(progress.discoveryFailed, 1, "A failed messages read must be reported as a number discovery failure");
   }
   console.log("PASS: allocation queue cancellation, read capacity, first-ready verification, warm burst uniqueness, offline invalidation, and request deadlines.");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

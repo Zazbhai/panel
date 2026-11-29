@@ -257,7 +257,7 @@ let numberMappingProgressPublishPromise = null;
 let numberMappingProgressPublishAt = 0;
 let numberMappingProgressPublishPending = false;
 let numberMappingPrefetchState = {
-  status: "idle", total: 0, completed: 0, failed: 0, mappings: 0,
+  status: "idle", total: 0, completed: 0, failed: 0, statusFailed: 0, discoveryFailed: 0, mappings: 0,
   discoveryTotal: 0, discoveryCompleted: 0, startedAt: null, completedAt: null
 };
 
@@ -1515,7 +1515,8 @@ async function prefetchAllNumberMappings() {
   });
   numberMappingPrefetchState = {
     status: databases.length ? "running" : "complete",
-    total: databases.length, completed: 0, failed: 0, mappings: progress.mappings || 0,
+    total: databases.length, completed: 0, failed: 0, statusFailed: 0, discoveryFailed: 0,
+    mappings: progress.mappings || 0,
     discoveryTotal: databases.length, discoveryCompleted: 0,
     startedAt: Date.now(), completedAt: databases.length ? null : Date.now()
   };
@@ -1586,6 +1587,7 @@ async function prefetchAllNumberMappings() {
       ), taskController.signal);
       if (discovery.messageReadFailures > 0) {
         discoveryFailures += 1;
+        numberMappingPrefetchState.discoveryFailed += 1;
         if (Number(discovery.upstreamError?.status) === 503) {
           unavailable503Databases.add(database);
           noteInventoryFailure(database, discovery.upstreamError);
@@ -1598,6 +1600,7 @@ async function prefetchAllNumberMappings() {
     } catch (error) {
       if (runController.signal.aborted) throw error;
       discoveryFailures += 1;
+      numberMappingPrefetchState.discoveryFailed += 1;
       if (Number(error?.status) === 503) unavailable503Databases.add(database);
       noteInventoryFailure(database, error);
       if (!failedDatabases.has(database)) {
@@ -1672,6 +1675,7 @@ async function prefetchAllNumberMappings() {
         if (runController.signal.aborted) throw error;
         failed = true;
         failedDatabases.add(database);
+        numberMappingPrefetchState.statusFailed += 1;
         if (Number(error?.status) === 503) unavailable503Databases.add(database);
         numberMappingPrefetchState.discoveryCompleted += 1;
         noteInventoryFailure(database, error);
@@ -1826,6 +1830,7 @@ function inventoryCheckFailureReason(error) {
 
 function startManualInventoryCheck() {
   if (manualInventoryCheckPromise) return manualInventoryCheckPromise;
+  const retryFailedFirst = new Set(manualInventoryCheckState.failures.map((item) => item.database));
   manualInventoryCheckState = {
     status: "running", total: 0, completed: 0, failed: 0, failures: [], checkedAt: null,
     removalHandled: false, removed: []
@@ -1836,7 +1841,10 @@ function startManualInventoryCheck() {
     const databases = metadata?.databaseUrls || [];
     // A user-requested fresh check must cover every configured database, even
     // when its previous status timestamp is still inside the normal TTL.
-    const stale = databases;
+    // Recheck the prior failed set first, while still covering every configured
+    // database in this fresh pass.
+    const stale = [...databases].sort((left, right) =>
+      Number(retryFailedFirst.has(right)) - Number(retryFailedFirst.has(left)));
     if (!databases.length) {
       manualInventoryCheckState = {
         status: "complete", total: 0, completed: 0, failed: 0, failures: [], checkedAt: Date.now(),
