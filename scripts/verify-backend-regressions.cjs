@@ -186,6 +186,9 @@ function completedOrder() {
     order.createdAt = Date.now() - 1000;
     order.expiresAt = Date.now() + 600000;
     f.setRotation({ databaseUrls: ["https://fixture.firebaseio.com"], serviceUsage: {}, orders: [order] });
+    f.files.set([...f.files.keys()].find((file) => file.endsWith("services.json")), JSON.stringify([
+      { id: "fixture", name: "fixture", enabled: true, template: "Code [OTP]" }
+    ]));
     f.context.fetchSharedDatabaseJson = async () => {
       throw new TypeError("fetch failed");
     };
@@ -381,6 +384,32 @@ function completedOrder() {
     assert.deepEqual({ ...result }, { verified: true, status: "active" });
     assert.equal(verificationCalls, 3,
       "Short-lived partner indexing delays should be retried before the local number is released");
+  }
+  {
+    const f = serverFixture({ env: {
+      PARTNER_ORDER_VERIFY_URL: "https://verify.partner.test/api/order?tenant=panel&key=old&order_id=old",
+      PARTNER_ORDER_VERIFY_KEY: "key with&reserved=chars",
+      PARTNER_ORDER_VERIFY_ATTEMPTS: "1"
+    } });
+    let verificationCalls = 0;
+    f.fetch = async (url, options) => {
+      const parsed = new URL(url);
+      assert.equal(parsed.origin + parsed.pathname, "https://verify.partner.test/api/order");
+      assert.equal(parsed.searchParams.get("tenant"), "panel",
+        "Custom endpoint query parameters must be preserved");
+      assert.equal(parsed.searchParams.get("key"), "key with&reserved=chars",
+        "The configured key must be safely encoded into the verification request");
+      assert.deepEqual([...parsed.searchParams.getAll("order_id")], ["provider/custom id"],
+        "The custom endpoint must receive exactly the external order ID");
+      assert.equal(options.redirect, "error");
+      verificationCalls += 1;
+      return { ok: true, status: 200, text: async () => JSON.stringify({
+        found: true, order_id: "provider/custom id", status: "active"
+      }) };
+    };
+    const result = await f.context.verifyPartnerOrder("provider/custom id");
+    assert.deepEqual({ ...result }, { verified: true, status: "active" });
+    assert.equal(verificationCalls, 1);
   }
   {
     const f = serverFixture({ env: {
@@ -835,6 +864,10 @@ function completedOrder() {
   {
     const f = serverFixture();
     const urls = [];
+    f.context.setTimeout = (callback, delay) => {
+      if (delay <= 2499) setImmediate(callback);
+      return { unref() {} };
+    };
     f.fetch = async (url) => {
       urls.push(String(url));
       if (String(url).endsWith("/clients.json")) {
@@ -865,6 +898,10 @@ function completedOrder() {
   {
     const f = serverFixture();
     const urls = [];
+    f.context.setTimeout = (callback, delay) => {
+      if (delay <= 2499) setImmediate(callback);
+      return { unref() {} };
+    };
     f.fetch = async (url) => {
       urls.push(String(url));
       if (String(url).endsWith("/clients.json")) {
@@ -900,12 +937,19 @@ function completedOrder() {
     const order = completedOrder();
     order.expiresAt = Date.now() + 600000;
     f.setRotation({ databaseUrls: ["https://fixture.firebaseio.com"], serviceUsage: {}, orders: [order] });
+    await f.context.getRuntimeStore();
+    f.files.set([...f.files.keys()].find((file) => file.endsWith("services.json")), JSON.stringify([
+      { id: "fixture", name: "fixture", enabled: true, template: "Code [OTP]" }
+    ]));
     f.fetch = async () => ({ ok: true, status: 200, json: async () => ({}) });
     const result = await f.request(`/stubs/handler_api.php?action=getStatus&id=${order.orderId}&api_key=${f.apiKey}`);
     assert.equal(result.status, 200);
     assert.equal(result.body, "STATUS_OK:123456");
+    assert.equal(f.requests.length, 0,
+      "An already pooled OTP should return without waiting for another Firebase read");
+    await f.context.pollOrdersForWebhook();
     assert.equal(f.requests.length, 1,
-      "Unexpired completed orders must recheck Firebase so later OTPs can be discovered");
+      "The independent pool worker must continue checking unexpired completed orders for later OTPs");
   }
   {
     const f = serverFixture({ env: {
@@ -926,15 +970,19 @@ function completedOrder() {
     const result = await f.request(`/stubs/handler_api.php?action=getStatus&id=${order.orderId}&api_key=${f.apiKey}`);
     assert.equal(result.status, 200);
     assert.equal(result.body, "STATUS_OK:654321",
-      "Disabling webhook polling must preserve traditional getStatus OTP polling");
+      "The initial getStatus request should still find and store an OTP");
+    const readsAfterFirstOtp = f.requests.length;
     messages = {
       ...messages,
-      sms2: { message: "Your Code 777888", timestamp: now + 500 }
+      sms2: { message: "Your Code 777888", timestamp: Date.now() }
     };
     await new Promise((resolve) => setTimeout(resolve, 1100));
+    await f.context.pollOrdersForWebhook();
     const second = await f.request(`/stubs/handler_api.php?action=getStatus&id=${order.orderId}&api_key=${f.apiKey}`);
     assert.equal(second.body, "STATUS_OK:777888",
-      "Traditional getStatus polling must continue discovering later OTPs for an unexpired order");
+      "Background OTP pooling must store later OTPs even when webhooks are disabled");
+    assert.equal(f.requests.length, readsAfterFirstOtp + 1,
+      "A getStatus request with a pooled OTP should return from SQLite without reading Firebase");
     await f.context.deliverPendingOtpWebhooks();
     await f.context.pollOrdersForWebhook();
     assert(f.requests.every((url) => !url.startsWith("https://partner.test/")),
@@ -964,6 +1012,7 @@ function completedOrder() {
       "Cancelled and expired orders are not selected by the recurring OTP poll");
     f.fetch = async () => { throw new Error("Cancelled/expired orders must not read messages"); };
     const services = { services: [{ name: "fixture", enabled: true, template: "Code [OTP]" }] };
+    await f.context.pollOrdersForWebhook();
     await f.context.pollOneOrderForWebhook(staleCancelled, services);
     await f.context.pollOneOrderForWebhook(staleExpired, services);
     assert.equal(f.requests.length, 0,
@@ -1005,6 +1054,7 @@ function completedOrder() {
       return { ok: true, status: 200, json: async () => messages };
     };
     await f.context.pollOrdersForWebhook();
+    await f.context.deliverPendingOtpWebhooks();
     assert.equal(f.runtime.getOrder(order.orderId).receivedOtp, "123456",
       "Background polling must save OTPs without a partner getStatus call");
     assert.equal(callbacks.length, 1, "An OTP must be delivered without waiting for a provider order ID");
@@ -1023,6 +1073,7 @@ function completedOrder() {
       ...messages,
       sms2: { message: "Fixture code 654321", timestamp: now - 100 }
     };
+    f.context.deleteSharedDatabaseCacheEntry("https://fixture.firebaseio.com/messages/device-1.json");
     await new Promise((resolve) => setTimeout(resolve, 1100));
     await f.context.pollOrdersForWebhook();
     await f.context.deliverPendingOtpWebhooks();
@@ -1034,6 +1085,7 @@ function completedOrder() {
       ...messages,
       sms3: { message: "Fixture code 777888", timestamp: now - 50 }
     };
+    f.context.deleteSharedDatabaseCacheEntry("https://fixture.firebaseio.com/messages/device-1.json");
     await new Promise((resolve) => setTimeout(resolve, 1100));
     await f.context.pollOrdersForWebhook();
     assert.equal(callbacks.length, 3, "A failed provider attempt must keep the OTP queued");

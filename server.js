@@ -200,6 +200,8 @@ const otpWebhookUrl = process.env.OTP_WEBHOOK_URL || "";
 const otpWebhookSecret = process.env.OTP_WEBHOOK_SECRET || "";
 const otpWebhookIntervalMs = readPositiveIntegerEnv("OTP_WEBHOOK_POLL_INTERVAL_MS", 5000, 1000, 60000);
 const otpWebhookConcurrency = readPositiveIntegerEnv("OTP_WEBHOOK_POLL_CONCURRENCY", 16, 1, 64);
+const otpPoolingIntervalMs = readPositiveIntegerEnv("OTP_POOL_POLL_INTERVAL_MS", 5000, 1000, 60000);
+const otpPoolingConcurrency = readPositiveIntegerEnv("OTP_POOL_POLL_CONCURRENCY", 16, 1, 64);
 const otpWebhookDeliveryConcurrency = readPositiveIntegerEnv("OTP_WEBHOOK_DELIVERY_CONCURRENCY", 8, 1, 32);
 const otpWebhookBatchSize = readPositiveIntegerEnv("OTP_WEBHOOK_BATCH_SIZE", 100, 1, 200);
 const failedLoginAttempts = new Map();
@@ -213,9 +215,6 @@ const numberPoolFailures = new Map();
 const serviceAllocationOperations = new Map();
 const slowDatabases = new Map();
 const inventoryFailureBackoff = new Map();
-const automaticRotationRemovalThreshold = 3;
-const automaticRotationRemovalQueue = new Set();
-let automaticRotationRemovalPromise = null;
 // A compact freshness marker for clients.json. Large clients.json payloads are
 // intentionally excluded from the shared object cache, but their online state
 // still remains valid for the short allocation window after a pool scan.
@@ -238,11 +237,12 @@ let numberMappingPrefetchRunId = 0;
 let numberPoolWarmupPromise = null;
 let numberPoolWarmupTimer = null;
 let priorityStockTimer = null;
-let otpWebhookTimer = null;
+let otpPoolingTimer = null;
 let otpWebhookDeliveryTimer = null;
-let otpWebhookStartTimer = null;
-let otpWebhookPollPromise = null;
+let otpPoolingStartTimer = null;
+let otpPoolingPromise = null;
 let otpWebhookDeliveryPromise = null;
+const activeOtpOrderPolls = new Map();
 let otpWebhookQueueLogAt = 0;
 let otpWebhookPollLogAt = 0;
 let priorityStockPromise = null;
@@ -1245,12 +1245,16 @@ async function initializeOrderExpirationTimers() {
     void startNumberMappingPrefetch();
     void startNumberPoolWarmup();
   }
+  // OTP pooling has its own cross-process lock and must not depend on the
+  // inventory leader being this process. Cancelled/expired orders are filtered
+  // by activeOrders and rechecked again before their message read.
+  void startOtpPoolingWorker();
   if (!otpWebhookEnabled) {
-    console.log("OTP webhook worker disabled by OTP_WEBHOOK_ENABLED; OTPs will be checked only on getStatus requests.");
+    console.log("OTP webhook delivery disabled by OTP_WEBHOOK_ENABLED; background OTP pooling remains active.");
   } else if (!otpWebhookUrl || !otpWebhookSecret) {
-    console.error("OTP webhook worker disabled: OTP_WEBHOOK_URL and OTP_WEBHOOK_SECRET must both be set.");
+    console.error("OTP webhook delivery disabled: OTP_WEBHOOK_URL and OTP_WEBHOOK_SECRET must both be set; background OTP pooling remains active.");
   } else {
-    await startOtpWebhookWorker();
+    startOtpWebhookDeliveryWorker();
   }
   // Expiry is indexed and checked at claim/read time; no per-order timers or JSON rewrites.
   if (inventoryLeader && !priorityStockTimer) {
@@ -1274,29 +1278,37 @@ async function initializeOrderExpirationTimers() {
 }
 
 async function startOtpWebhookWorker() {
-  if (!otpWebhookEnabled || !otpWebhookUrl || !otpWebhookSecret || otpWebhookTimer) return;
+  return startOtpPoolingWorker();
+}
+
+async function startOtpPoolingWorker() {
+  if (otpPoolingTimer) return;
   if (!await acquireOtpWebhookWorkerLock()) {
-    if (!otpWebhookStartTimer) {
-      console.error("OTP webhook worker waiting for .otp-webhook-worker.lock; will retry startup.");
-      otpWebhookStartTimer = setTimeout(() => {
-        otpWebhookStartTimer = null;
-        void startOtpWebhookWorker().catch((error) => {
-          console.error("Could not retry OTP webhook worker startup:", error.message);
+    if (!otpPoolingStartTimer) {
+      console.error("OTP pool worker waiting for .otp-webhook-worker.lock; will retry startup.");
+      otpPoolingStartTimer = setTimeout(() => {
+        otpPoolingStartTimer = null;
+        void startOtpPoolingWorker().catch((error) => {
+          console.error("Could not retry OTP pool worker startup:", error.message);
         });
-      }, Math.max(otpWebhookIntervalMs, 5000));
-      otpWebhookStartTimer.unref();
+      }, Math.max(otpPoolingIntervalMs, 5000));
+      otpPoolingStartTimer.unref();
     }
     return;
   }
-  console.log(`OTP webhook worker started; polling active and completed orders every ${otpWebhookIntervalMs}ms.`);
+  console.log(`Background OTP pool worker started; scanning active and completed orders every ${otpPoolingIntervalMs}ms.`);
+  setTimeout(() => { void pollOrdersForWebhook(); }, 100).unref();
+  otpPoolingTimer = setInterval(pollOrdersForWebhook, otpPoolingIntervalMs);
+  otpPoolingTimer.unref();
+}
+
+function startOtpWebhookDeliveryWorker() {
+  if (!otpWebhookEnabled || !otpWebhookUrl || !otpWebhookSecret || otpWebhookDeliveryTimer) return;
   setTimeout(() => {
     void deliverPendingOtpWebhooks().catch((error) => {
       console.error("Could not resume pending OTP webhooks:", error.message);
     });
-    void pollOrdersForWebhook();
   }, 1500).unref();
-  otpWebhookTimer = setInterval(pollOrdersForWebhook, otpWebhookIntervalMs);
-  otpWebhookTimer.unref();
   otpWebhookDeliveryTimer = setInterval(() => {
     void deliverPendingOtpWebhooks().catch((error) => {
       console.error("Could not drain pending OTP webhooks:", error.message);
@@ -1413,7 +1425,6 @@ async function deliverPendingOtpWebhooksOnce() {
 }
 
 async function pollOneOrderForWebhook(order, services) {
-  if (!otpWebhookEnabled) return;
   const store = await getRuntimeStore();
   const currentOrder = await store.call("getOrder", order.orderId);
   if (!currentOrder || !["active", "completed"].includes(currentOrder.status)
@@ -1438,16 +1449,15 @@ async function pollOneOrderForWebhook(order, services) {
     const updated = await store.call("updateOrderState", { id: order.orderId, matches });
     if (updated?.receivedOtp) {
       recentOrdersCache = null;
-      await deliverPendingOtpWebhooks();
     }
   } catch (error) {
-    if (error.code !== "RESPONSE_TOO_LARGE") console.error(`Webhook OTP poll failed for ${order.orderId}:`, error.message);
+    if (error.code !== "RESPONSE_TOO_LARGE") console.error(`Background OTP pool read failed for ${order.orderId}:`, error.message);
   }
 }
 
 async function pollOrdersForWebhook() {
-  if (!otpWebhookEnabled || otpWebhookPollPromise || !otpWebhookUrl || !otpWebhookSecret) return;
-  otpWebhookPollPromise = (async () => {
+  if (otpPoolingPromise) return otpPoolingPromise;
+  otpPoolingPromise = (async () => {
     try {
       const [store, services] = await Promise.all([getRuntimeStore(), readConfiguredServices()]);
       let after = null;
@@ -1455,24 +1465,34 @@ async function pollOrdersForWebhook() {
       while (true) {
         const orders = await store.call("activeOrders", { limit: 500, after });
         scanned += orders.length;
-        for (let index = 0; index < orders.length; index += otpWebhookConcurrency) {
-          await Promise.all(orders.slice(index, index + otpWebhookConcurrency)
+        for (let index = 0; index < orders.length; index += otpPoolingConcurrency) {
+          await Promise.all(orders.slice(index, index + otpPoolingConcurrency)
             .map((order) => pollOneOrderForWebhook(order, services)));
-          await deliverPendingOtpWebhooks();
         }
         if (orders.length < 500) break;
         const last = orders.at(-1);
         after = { createdAt: last.createdAt, orderId: last.orderId };
       }
       if (Date.now() - otpWebhookPollLogAt >= 30000) {
-        console.log(`[OTP webhook] poll complete: scanned ${scanned} active/completed order(s); configured services=${services.services.length}.`);
+        console.log(`[OTP pool] scan complete: checked ${scanned} active/completed order(s); configured services=${services.services.length}.`);
         otpWebhookPollLogAt = Date.now();
       }
-      await deliverPendingOtpWebhooks();
-    } catch (error) { console.error("OTP webhook polling failed:", error.message); }
-    finally { otpWebhookPollPromise = null; }
+      if (otpWebhookEnabled && otpWebhookUrl && otpWebhookSecret) {
+        await deliverPendingOtpWebhooks();
+      }
+    } catch (error) { console.error("Background OTP pool scan failed:", error.message); }
+    finally { otpPoolingPromise = null; }
   })();
-  await otpWebhookPollPromise;
+  await otpPoolingPromise;
+}
+
+function refreshOtpOrderInBackground(order) {
+  if (activeOtpOrderPolls.has(order.orderId)) return;
+  const poll = readConfiguredServices()
+    .then((services) => pollOneOrderForWebhook(order, services))
+    .catch((error) => console.error(`Could not refresh pooled OTP for ${order.orderId}:`, error.message))
+    .finally(() => activeOtpOrderPolls.delete(order.orderId));
+  activeOtpOrderPolls.set(order.orderId, poll);
 }
 
 async function acquireInventoryWorkerLock() {
@@ -1789,48 +1809,6 @@ function noteInventoryFailure(database, error = null) {
     ? Math.max(5000, numberMappingPrefetchIntervalMs)
     : Math.min(numberMappingFailureCooldownMs, 30000 * (2 ** (attempts - 1)));
   inventoryFailureBackoff.set(database, { attempts, retryAt: Date.now() + cooldownMs, status: error?.status || null });
-  // HTTP 503 is a transient capacity signal, not evidence that this database
-  // is permanently broken. Keep it deferred at the bottom and retry after the
-  // cooldown instead of removing a large batch during a shared outage.
-  if (Number(error?.status) === 503) return;
-  if (attempts >= automaticRotationRemovalThreshold) {
-    automaticRotationRemovalQueue.add(database);
-    void flushAutomaticRotationRemovalQueue();
-  }
-}
-
-function flushAutomaticRotationRemovalQueue() {
-  if (automaticRotationRemovalPromise) return automaticRotationRemovalPromise;
-  automaticRotationRemovalPromise = (async () => {
-    while (automaticRotationRemovalQueue.size) {
-      const requested = [...automaticRotationRemovalQueue];
-      requested.forEach((database) => automaticRotationRemovalQueue.delete(database));
-      try {
-        const result = await withRotationLock(async () => {
-          const state = await readRotationMetadata();
-          const failed = new Set(requested);
-          const removable = state.databaseUrls.filter((database) => failed.has(database));
-          // Never allow an automated failure sweep to empty the rotation.
-          const remaining = state.databaseUrls.filter((database) => !failed.has(database));
-          if (!removable.length || !remaining.length) return [];
-          const removed = removable;
-          state.databaseUrls = remaining;
-          await saveRotationMetadata(state);
-          return removed;
-        });
-        for (const database of result) {
-          inventoryFailureBackoff.delete(database);
-          console.warn(`Removed database from rotation after ${automaticRotationRemovalThreshold} consecutive inventory failures: ${database}`);
-        }
-      } catch (error) {
-        console.error("Could not automatically remove repeatedly failing databases from rotation:", error.message);
-      }
-    }
-  })().finally(() => {
-    automaticRotationRemovalPromise = null;
-    if (automaticRotationRemovalQueue.size) void flushAutomaticRotationRemovalQueue();
-  });
-  return automaticRotationRemovalPromise;
 }
 
 function inventoryCheckFailureReason(error) {
@@ -2216,7 +2194,8 @@ async function verifyPartnerOrder(externalOrderId) {
   try {
     endpoint = new URL(partnerOrderVerifyUrl);
     if (endpoint.protocol !== "https:") throw new Error("verification endpoint must use HTTPS");
-    endpoint.search = new URLSearchParams({ key: partnerOrderVerifyKey, order_id: externalOrderId }).toString();
+    endpoint.searchParams.set("key", partnerOrderVerifyKey);
+    endpoint.searchParams.set("order_id", externalOrderId);
   } catch (error) {
     return { verified: false, retryable: true, reason: error.message };
   }
@@ -4185,6 +4164,11 @@ async function handleLocalOtpRequest(requestUrl, response) {
     return;
   }
   if (action === "getStatus") {
+    if (reservation.receivedOtp !== null) {
+      refreshOtpOrderInBackground(reservation);
+      sendText(response, 200, `STATUS_OK:${reservation.receivedOtp}`);
+      return;
+    }
     // Service matching and Firebase message retrieval are independent. Start
     // both together so a cold getStatus request pays the slower of the two,
     // rather than their sum.
@@ -4766,7 +4750,10 @@ async function handleRequest(request, response) {
     if (request.method !== "GET") { response.writeHead(405, { Allow: "GET" }); response.end("Method Not Allowed"); return; }
     try {
       const status = await (await getRuntimeStore()).call("otpWebhookStatus");
-      sendJson(response, 200, { enabled: otpWebhookEnabled, configured: Boolean(otpWebhookUrl && otpWebhookSecret), worker: Boolean(otpWebhookTimer), ...status });
+      sendJson(response, 200, {
+        enabled: otpWebhookEnabled, configured: Boolean(otpWebhookUrl && otpWebhookSecret),
+        worker: Boolean(otpWebhookDeliveryTimer), pooling: Boolean(otpPoolingTimer), ...status
+      });
     } catch (error) { sendJson(response, 500, { error: "Could not read webhook status." }); }
     return;
   }

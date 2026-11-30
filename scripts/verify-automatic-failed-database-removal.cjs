@@ -11,26 +11,24 @@ const serverFixture = require("./server-fixture.cjs");
   await fixture.context.getRuntimeStore();
   fixture.runtime.remember({ database: databases[0], deviceId: "saved", number: "9000000103" });
 
-  for (let attempt = 0; attempt < 3; attempt++) fixture.context.noteInventoryFailure(databases[0]);
-  await vm.runInContext("automaticRotationRemovalPromise", fixture.context);
+  for (let attempt = 0; attempt < 5; attempt++) fixture.context.noteInventoryFailure(databases[0]);
 
-  assert.deepEqual(fixture.runtime.metadata().databaseUrls, [databases[1]],
-    "Three consecutive inventory failures should automatically remove that URL from rotation");
+  assert.deepEqual(fixture.runtime.metadata().databaseUrls, databases,
+    "Repeated inventory failures must not automatically remove a URL from rotation");
   assert.equal(fixture.runtime.sql("SELECT COUNT(*) AS count FROM numbers").get().count, 1,
     "Automatic removal must preserve saved number mappings");
 
   const onlyDatabase = serverFixture();
   onlyDatabase.setRotation({ initialized: true, databaseUrls: [databases[0]], serviceUsage: {}, orders: [] });
   await onlyDatabase.context.getRuntimeStore();
-  for (let attempt = 0; attempt < 3; attempt++) onlyDatabase.context.noteInventoryFailure(databases[0]);
-  await vm.runInContext("automaticRotationRemovalPromise", onlyDatabase.context);
+  for (let attempt = 0; attempt < 5; attempt++) onlyDatabase.context.noteInventoryFailure(databases[0]);
   assert.deepEqual(onlyDatabase.runtime.metadata().databaseUrls, [databases[0]],
     "Automatic removal must always leave at least one database in rotation");
 
   const transient = serverFixture();
   transient.setRotation({ initialized: true, databaseUrls: databases, serviceUsage: {}, orders: [] });
   await transient.context.getRuntimeStore();
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     const error = Object.assign(new Error("Firebase capacity temporarily unavailable"), { status: 503 });
     transient.context.noteInventoryFailure(databases[0], error);
   }
@@ -38,5 +36,5 @@ const serverFixture = require("./server-fixture.cjs");
   assert.deepEqual(transient.runtime.metadata().databaseUrls, databases,
     "HTTP 503 capacity failures must not automatically remove a database");
 
-  console.log("PASS: three consecutive inventory failures remove rotation URLs automatically while preserving mappings and the final URL.");
+  console.log("PASS: repeated inventory failures leave URLs in rotation and preserve saved mappings.");
 })().catch((error) => { console.error(error); process.exitCode = 1; });
