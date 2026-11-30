@@ -25,3 +25,4 @@ runtime.sqlite-*
 .inventory-worker.lock
 .otp-webhook-worker.lock
 rotation.pre-sqlite.json
+restore_removed_databases_report.json
